@@ -190,11 +190,14 @@ type Snapshot = {
   observed: string | null;
   field: number[] | null;
   mode: string;
+  kpObserved?: number | null;
+  metUpdated?: number | null;
 };
 export async function latest(bucket?: R2Bucket) {
   const obj = await bucket?.get("latest.json");
   if (obj && Date.now() - obj.uploaded.getTime() < 10 * 60000) {
     const data = await obj.json<Snapshot>();
+    if (data.metUpdated == null) data.metUpdated = obj.uploaded.getTime();
     if (data.start === Math.floor(Date.now() / hour) * hour) return data;
   }
   return undefined;
@@ -203,6 +206,11 @@ type History = Record<number, Snapshot>;
 export async function archive(bucket: R2Bucket) {
   const earlier = await bucket.get("latest.json");
   const previous = await earlier?.json<Snapshot>();
+  if (previous && earlier) {
+    const fallback = earlier.uploaded.getTime();
+    if (previous.metUpdated == null) previous.metUpdated = fallback;
+    for (const p of previous.places) if (p.updated == null) p.updated = fallback;
+  }
   const data = await grid(false, true, previous);
   if (data.mode !== "live") return;
   if (previous?.start !== data.start || previous.places.length !== lattice.length) {

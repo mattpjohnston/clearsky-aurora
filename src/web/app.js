@@ -150,7 +150,7 @@ function updateDetails() {
 }
 const theme = getComputedStyle(document.documentElement);
 const tokenColor = (key) => theme.getPropertyValue("--" + key).trim();
-const colors = { moon: tokenColor("moon"), cloud: tokenColor("cloud"), aurora: tokenColor("aurora") };
+const chartColors = () => ({ moon: tokenColor("moon"), cloud: tokenColor("cloud"), aurora: tokenColor("aurora") });
 function chart() {
   const canvas = el("graph");
   const w = (canvas.width = canvas.clientWidth * 2),
@@ -171,7 +171,7 @@ function plot(ctx, w, height, count, scale) {
     ctx.fillStyle = tokenColor("grid");
     ctx.fillRect((i * w) / count, 0, 2, height);
   }
-  for (const [key, color] of Object.entries(colors)) {
+  for (const [key, color] of Object.entries(chartColors())) {
     const size = (key === "moon" ? 6 : 8) * scale;
     const points = series.map((p, i) => [
       Math.round(((w - size) * i) / (series.length - 1) + size / 2),
@@ -364,7 +364,7 @@ el("export").onclick = () => {
   ];
   rows.forEach((line, i) => ctx.fillText(line, 200, 740 + i * 155, 3430));
   for (const [i, key] of ["Aurora", "Cloud", "Moon"].entries()) {
-    ctx.fillStyle = colors[key.toLowerCase()];
+    ctx.fillStyle = chartColors()[key.toLowerCase()];
     ctx.fillText(key + " " + pct(row[key.toLowerCase()]), 200 + i * 1100, 895);
   }
   ctx.save();
@@ -430,6 +430,12 @@ for (const id of ["replay", "forecast"])
     update();
   };
 window.addEventListener("resize", () => {
+  if (series) chart();
+});
+new ResizeObserver(() => {
+  if (series) chart();
+}).observe(el("plot"));
+requestAnimationFrame(() => {
   if (series) chart();
 });
 const get = async (path) => {
