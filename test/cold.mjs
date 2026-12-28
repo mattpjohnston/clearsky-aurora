@@ -21,6 +21,7 @@ export async function cold(port) {
         const configure = Object.getOwnPropertyDescriptor(GPUCanvasContext.prototype, "configure").value;
         GPUCanvasContext.prototype.configure = function (...args) {
           this.canvas.dataset.configuredSize = this.canvas.width + "x" + this.canvas.height;
+          this.canvas.dataset.alphaMode = args[0]?.alphaMode ?? "";
           return configure.apply(this, args);
         };
       });
@@ -48,7 +49,7 @@ export async function cold(port) {
       const dimensions = await page.locator("#air").evaluate((canvas) => ({
         configured: canvas.dataset.configuredSize,
         actual: canvas.width + "x" + canvas.height,
-        alphaMode: canvas.getContext("webgpu")?.getConfiguration()?.alphaMode,
+        alphaMode: canvas.getContext("webgpu")?.getConfiguration?.()?.alphaMode ?? canvas.dataset.alphaMode,
       }));
       assert.equal(
         dimensions.configured,
