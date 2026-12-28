@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import worker from "../dist/index.js";
+import worker from "../.cloudflare/output/v1/workers/default/bundle/index.js";
 
 test("GET / returns 200 HTML", async () => {
   const res = await worker.fetch(new Request("https://clearsky-aurora.matthewjohnston89.workers.dev/"), {});

@@ -58,7 +58,7 @@ This repository implements **ONLY Brief #3 — ClearSky Aurora** from the Drop 1
 
 ## Product & Platform Rules (from cf-saas-starter)
 - **Package manager & runtime:** `pnpm` + `pnpm-lock.yaml` + Node 24 LTS. Do not commit `package-lock.json`.
-- **Cloudflare Workers:** Deploy with `pnpm exec wrangler deploy`. Run `pnpm run types` (`wrangler types`) after any binding change in `wrangler.jsonc`. `cf` CLI (`1.4.0` on `ws`) is available if Cloudflare resource management is needed.
+- **Cloudflare Workers:** Deploy with `pnpm exec cf deploy`. Run `pnpm run types` (`cf workers types`) after any binding change in `cloudflare.config.ts`. `cf` CLI (`1.4.0` on `ws`) is available if Cloudflare resource management is needed.
 - **No paid services beyond Cloudflare Workers Paid and Stripe.**
 - **Public pages:** Show only the brand (**ClearSky Aurora**) and its `support@` contact address (e.g. `support@clearsky-aurora.uk`). Never name Matt or describe how the business is run.
 - **Stripe Test Mode ONLY:** Use `env.STRIPE_TEST_SECRET_KEY` ONLY and reject any non-`sk_test_` key. Never mix Stripe test and live mode. Never use live Stripe keys or custom production domains in staging preview.
@@ -73,7 +73,7 @@ This repository implements **ONLY Brief #3 — ClearSky Aurora** from the Drop 1
 - **Worktree & Staging Deploy Checklist:**
   - In a fresh git worktree, run `pnpm install --frozen-lockfile` if `node_modules/` is missing.
   - Run `pnpm run types` if bindings changed, then verify `npm run typecheck && npm run build && npm run test:e2e` exit `0`.
-  - Deploy staging preview with `pnpm exec wrangler deploy` (`STRIPE_TEST_SECRET_KEY` is already configured as a Worker secret on `clearsky-aurora`).
+  - Deploy staging preview with `pnpm exec cf deploy` (`STRIPE_TEST_SECRET_KEY` is already configured as a Worker secret on `clearsky-aurora`).
   - Verify `curl -fsSI https://clearsky-aurora.matthewjohnston89.workers.dev` returns HTTP 200.
   - Commit all changes cleanly to the current git branch.
 
