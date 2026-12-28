@@ -155,7 +155,7 @@ function chart() {
   const canvas = el("graph");
   const w = (canvas.width = canvas.clientWidth * 2),
     height = (canvas.height = canvas.clientHeight * 2);
-  const ctx = canvas.getContext("2d");
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
   const count = innerWidth < 840 ? 4 : 8;
   el("ticks").replaceChildren();
   for (let i = 0; i <= count; i++) {
@@ -435,6 +435,9 @@ window.addEventListener("resize", () => {
 new ResizeObserver(() => {
   if (series) chart();
 }).observe(el("plot"));
+el("graph").addEventListener("contextrestored", () => {
+  if (series) chart();
+});
 requestAnimationFrame(() => {
   if (series) chart();
 });
@@ -478,6 +481,7 @@ state.pin = state.data.places[0];
 update();
 render = await ready;
 if (render) render(state);
+if (series) chart();
 else {
   open("Map unavailable");
   set("message", "Reload to try again. You can still choose a location and check its forecast.");
