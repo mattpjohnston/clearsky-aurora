@@ -26,7 +26,7 @@ export async function checkout(req: Request, key?: string) {
     cloud > 25
   )
     return fail("Check the pins and alert thresholds.");
-  if (!key?.startsWith("sk_test_") || key.length <= 8)
+  if (!(key?.startsWith("sk_test_") || key?.startsWith("rk_test_")) || key.length <= 8)
     return fail("Test checkout is unavailable. Your settings are still here.", 503);
   const monthly = plan === "monthly_alerts";
   const origin = new URL(req.url).origin;

@@ -185,3 +185,15 @@ await test("checkout fixes GBP prices and rejects unsafe redirects and Stripe er
     assert.doesNotMatch(await response.text(), /private failure/);
   }
 });
+
+test("POST /api/checkout rejects rk_live_ keys with 503", async () => {
+  const res = await worker.fetch(
+    new Request("https://clearsky-aurora.matthewjohnston89.workers.dev/api/checkout", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ plan: "season_pass", pins: ["57.08,-3.67"], channel: "Email", aurora: 30, cloud: 25 }),
+    }),
+    { STRIPE_TEST_SECRET_KEY: "rk_live_forbidden_key_12345" },
+  );
+  assert.equal(res.status, 503);
+});
