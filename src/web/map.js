@@ -243,7 +243,7 @@ export async function setup(select) {
     scale = Math.max(5, height / 48) * zoom;
     cx = w * (w < 840 ? 0.54 : 0.55) + dx;
     cy = height * 0.51 + merc(61.5) * scale + dy;
-    const ctx = land.getContext("2d");
+    const ctx = land.getContext("2d", { willReadFrequently: true });
     ctx.scale(dpr, dpr);
     ctx.fillStyle = "#050d19";
     ctx.fillRect(0, 0, w, height);
