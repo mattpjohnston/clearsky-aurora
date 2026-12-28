@@ -1,3 +1,5 @@
+import { validateDestination } from "./web/destination.js";
+
 export async function checkout(req: Request, key?: string) {
   const fail = (error: string, status = 400) => Response.json({ error }, { status });
   if (!req.headers.get("content-type")?.startsWith("application/json")) return fail("Send JSON.", 415);
@@ -8,6 +10,7 @@ export async function checkout(req: Request, key?: string) {
   const { pins = [], channel = "Email", aurora = 30, cloud = 25 } = input;
   if (
     !Array.isArray(pins) ||
+    pins.length < 1 ||
     pins.length > 5 ||
     pins.some(
       (pin: unknown) =>
@@ -26,7 +29,9 @@ export async function checkout(req: Request, key?: string) {
     cloud > 25
   )
     return fail("Check the pins and alert thresholds.");
-  if (!(key?.startsWith("sk_test_") || key?.startsWith("rk_test_")) || key.length <= 8)
+  const destination = validateDestination(channel, input["destination"]);
+  if (!destination) return fail("Enter a valid delivery destination.");
+  if (!key?.startsWith("sk_test_") || key.length <= 8)
     return fail("Test checkout is unavailable. Your settings are still here.", 503);
   const monthly = plan === "monthly_alerts";
   const origin = new URL(req.url).origin;
@@ -42,6 +47,7 @@ export async function checkout(req: Request, key?: string) {
     "metadata[plan]": plan,
     "metadata[pins]": pins.join(";"),
     "metadata[channel]": channel,
+    "metadata[destination]": destination,
     "metadata[aurora]": String(aurora),
     "metadata[cloud]": String(cloud),
   });

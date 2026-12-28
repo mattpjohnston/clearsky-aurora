@@ -12,9 +12,9 @@ colors:
   ink: "#09271e"
   warning: "#ffca85"
   alert-bg: "#392c1b"
-  aurora: "{colors.primary}"
+  aurora: "#2ee89a"
   cloud: "#83bafa"
-  moon: "#c3a2ff"
+  moon: "#d4d8e0"
 typography:
   sans:
     fontFamily: Instrument Sans
@@ -48,7 +48,7 @@ ClearSky Aurora helps photographers choose where and when to look for aurora. Th
 
 ## Colors
 
-Use mint for the aurora trace, the selected pin and the main action. Keep cloud blue and moon violet across the chart, legend and camera card. Pair amber with a written exception such as stale or simulated data. Leave current readings unbadged.
+Use mint for the aurora trace, the selected pin and the main action. Use blue for cloud and silver for the moon reading. Keep zero readings neutral. Pair amber with a written exception such as stale or simulated data. Leave current readings unbadged.
 
 ## Typography
 
@@ -66,8 +66,8 @@ Keep grain in the atmospheric canvas beneath all map labels. Give readings and c
 
 ## Components
 
-Keep the source and sample age beside the outlook. Show an unavailable measurement as a dash. Distinguish an old reading from a demo, including after a refresh fails.
+Lead with the viewing verdict. Show the oldest sample age once and name the feed when stale. Show an unavailable measurement as a dash. Distinguish an old reading from a demo, including after a refresh fails.
 
-Draw straight segments between observations and mark individual samples with squares. Keep isolated samples visible. Let the slider move by keyboard as well as touch. Respect reduced motion and keep the current sample visible when playback stops.
+Draw straight segments between consecutive aurora and cloud observations. Mark only isolated observations and the selected hour with squares. Shade darkness and distinguish clear, dark hours. Show moon illumination as a reading only. Let the slider move by keyboard as well as touch. Respect reduced motion and keep the current sample visible when playback stops.
 
 Give Alerts the only filled action on the map. Keep playback neutral. Use a single filled submit action in each form and return focus to the opener on dismissal.
