@@ -1,0 +1,1 @@
+{ "entry": ["src/web/app.js", "test/*.mjs"], "project": ["src/**/*.{ts,js}", "test/*.mjs", "*.ts"] }
