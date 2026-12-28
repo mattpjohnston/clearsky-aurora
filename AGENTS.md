@@ -43,3 +43,10 @@ Do NOT implement Brief #1 (CapShock Live) or Brief #2 (PressReady).
    - One-tap **"Alert me only when skies are clear"** CTA opening a crisp Dual-Gate Clear-Sky Alerts drawer/modal:
      - Configure up to 5 pins, aurora threshold %, max cloud % (default 25%), and alert channel (email / webhook / Pushover / Telegram).
      - Checkout buttons for **£9 Winter 2026/27 Season Pass** and **£5/mo Dual-Gate Alerts** wired to `POST /api/checkout` (Stripe Test Mode).
+
+## Worktree & Staging Deploy Checklist
+- Because `agentjob` runs in a fresh git worktree, run `npm install --no-audit --no-fund` first if `node_modules/` is missing.
+- Verify `npm run typecheck && npm run build && npm run test:e2e` all exit 0.
+- Deploy the staging preview Worker with `npx wrangler deploy` (Wrangler OAuth is already authenticated on `ws`, and `STRIPE_TEST_SECRET_KEY` is configured as a Cloudflare Worker secret).
+- Verify `curl -fsSI https://clearsky-aurora.matthewjohnston89.workers.dev` returns HTTP 200 and `curl -fsS https://clearsky-aurora.matthewjohnston89.workers.dev/health` returns `{"ok":true,...}`.
+- Commit all changes cleanly to the current git branch.
