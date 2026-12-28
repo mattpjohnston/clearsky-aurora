@@ -187,17 +187,39 @@ function updateDetails() {
 const theme = getComputedStyle(document.documentElement);
 const tokenColor = (key) => theme.getPropertyValue("--" + key).trim();
 const chartColors = () => ({ moon: tokenColor("moon"), cloud: tokenColor("cloud"), aurora: tokenColor("aurora") });
-function chart() {
-  const canvas = el("graph");
-  const scale = Math.min(devicePixelRatio, 2);
-  const width = Math.round(canvas.clientWidth * scale);
-  const height = Math.round(canvas.clientHeight * scale);
-  if (!width || !height) return;
-  if (canvas.width !== width || canvas.height !== height) {
-    canvas.width = width;
-    canvas.height = height;
+const graph = el("graph");
+let graphVersion = 0,
+  graphPainted = 0,
+  graphFrame = 0;
+function paintGraph() {
+  if (graphFrame) {
+    cancelAnimationFrame(graphFrame);
+    graphFrame = 0;
   }
-  plot(canvas.getContext("2d", { willReadFrequently: true }), width, height, scale);
+  if (!series || graphPainted === graphVersion) return;
+  const scale = Math.min(devicePixelRatio, 2);
+  const width = Math.round(graph.clientWidth * scale);
+  const height = Math.round(graph.clientHeight * scale);
+  if (!width || !height) return;
+  const ctx = graph.getContext("2d", { willReadFrequently: true });
+  if (!ctx || ctx.isContextLost?.()) return;
+  if (graph.width !== width || graph.height !== height) {
+    graph.width = width;
+    graph.height = height;
+  }
+  plot(ctx, width, height, scale);
+  if (!ctx.isContextLost?.()) graphPainted = graphVersion;
+}
+function scheduleGraph() {
+  if (graphFrame || !series || graphPainted === graphVersion) return;
+  graphFrame = requestAnimationFrame(() => {
+    graphFrame = 0;
+    paintGraph();
+  });
+}
+function chart() {
+  graphVersion++;
+  paintGraph();
 }
 function plot(ctx, width, height, scale) {
   const fontSize = Number.parseFloat(getComputedStyle(el("graph")).fontSize) * scale;
@@ -722,8 +744,13 @@ window.addEventListener("resize", () => {
 new ResizeObserver(() => {
   if (series) chart();
 }).observe(el("plot"));
-el("graph").addEventListener("contextrestored", () => {
-  if (series) chart();
+// Do not preventDefault on Canvas 2D contextlost; canceling blocks browser restoration.
+graph.addEventListener("contextlost", () => {
+  graphPainted = 0;
+});
+graph.addEventListener("contextrestored", () => {
+  graphPainted = 0;
+  scheduleGraph();
 });
 requestAnimationFrame(() => {
   if (series) chart();
