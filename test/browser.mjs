@@ -137,12 +137,12 @@ try {
     }
     await page.locator("#channel").selectOption("Webhook");
     await page.locator("#destination").fill("http://example.test/alerts");
-    await button("Open test checkout").click();
+    await button("Continue to checkout").click();
     assert.ok(await page.locator("#destination").evaluate((e) => e.validity.customError));
     await page.locator("#channel").selectOption("Email");
     await page.locator("#destination").fill("person@example.test");
-    await button("Open test checkout").click();
-    await page.getByText(/Test checkout is unavailable/).waitFor();
+    await button("Continue to checkout").click();
+    await page.getByText(/Checkout is unavailable/).waitFor();
     await check();
     await page.keyboard.press("Escape");
     const now = Date.UTC(2026, 11, 28, 22);
@@ -271,6 +271,32 @@ try {
     await page.locator("#verdict").getByText("No clear, dark hours", { exact: true }).waitFor();
     await fits();
     await check();
+    const privateId = crypto.randomUUID();
+    let lookups = 0;
+    await page.route("**/api/entitlement?*", (r) => {
+      lookups++;
+      return r.fulfill({
+        json:
+          lookups === 1
+            ? { status: "pending" }
+            : lookups === 2
+              ? { status: "active", active: true, plan: "season_pass", token: privateId }
+              : { status: "revoked", active: false },
+      });
+    });
+    await page.goto("http://localhost:" + port + "/checkout/success?session_id=cs_live_example");
+    await page.getByText("Awaiting payment confirmation").waitFor();
+    await page.getByText("Access confirmed").waitFor();
+    assert.equal(
+      await page.locator("#accessUrl").inputValue(),
+      "http://localhost:" + port + "/checkout/success?token=" + privateId,
+    );
+    await check();
+    await page.locator("#magic").click();
+    await page.getByText("Subscription ended").waitFor();
+    assert.ok(await page.locator("#confirmed").isHidden());
+    await page.keyboard.press("Escape");
+    await page.waitForURL("http://localhost:" + port + "/");
     for (const path of [hub, "/tonight/edinburgh"]) {
       const response = await report(path);
       const body = await response.text();

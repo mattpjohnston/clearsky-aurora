@@ -138,16 +138,25 @@
     /></label>
     <label
       >Plan<select id="plan">
-        <option value="season_pass">Winter 2026/27 Season Pass for £9</option>
+        <option value="season_pass">Winter pass through 30 April 2027 for £9</option>
         <option value="monthly_alerts">Monthly alerts for £5/month</option>
       </select></label
     >
     <p>
-      Use sample details. Stripe receives the destination, coordinates and alert settings in test mode. No charges or
-      notifications.
+      Stripe receives your destination, coordinates and alert settings. Checkout grants access to your plan.
+      Notification delivery is not yet available.
     </p>
-    <button class="primary" id="pay">Open test checkout</button>
+    <button class="primary" id="pay">Continue to checkout</button>
   </form>
+  <div id="access" hidden>
+    <div id="confirmed" hidden>
+      <p id="planStatus"></p>
+      <p>Save this private link to reopen your plan. Anyone with the link can use it.</p>
+      <a id="magic">Your access link</a>
+      <label>Private link<input id="accessUrl" readonly /></label>
+    </div>
+    <button id="retry" hidden>Check again</button>
+  </div>
   <div id="options" hidden>
     <label><input type="checkbox" id="aurora" checked />Aurora visibility</label
     ><label><input type="checkbox" id="clouds" checked />Cloud cover</label

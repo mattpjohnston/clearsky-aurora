@@ -1,7 +1,8 @@
 import monoLicense from "./web/paper-mono-LICENSE.txt?raw";
 import sansLicense from "./web/instrument-sans-LICENSE.txt?raw";
 import relief from "./web/relief.jpg?inline";
-import { checkout } from "./checkout";
+import { entitlement, webhook } from "./entitlements";
+import { checkout, stripeMode } from "./checkout";
 import { ogPng } from "./og";
 import { faviconIco } from "./favicon";
 import faviconSvg from "./web/favicon.svg?raw";
@@ -20,6 +21,8 @@ import sans from "./web/instrument-sans.woff2?inline";
 
 export interface Env {
   SKY?: R2Bucket;
+  STRIPE_SECRET_KEY?: string;
+  STRIPE_WEBHOOK_SECRET?: string;
   STRIPE_TEST_SECRET_KEY?: string;
 }
 function fontBytes(url: string) {
@@ -44,8 +47,15 @@ export default {
     if (env.SKY) await archive(env.SKY);
   },
   async fetch(request: Request, env: Env): Promise<Response> {
-    const path = new URL(request.url).pathname;
-    if (path === "/api/checkout" && request.method === "POST") return checkout(request, env.STRIPE_TEST_SECRET_KEY);
+    const url = new URL(request.url);
+    const path = url.pathname;
+    const stripeKey = env.STRIPE_SECRET_KEY || env.STRIPE_TEST_SECRET_KEY;
+    if (path === "/api/checkout" && request.method === "POST")
+      return checkout(request, stripeKey, Boolean(env.SKY && env.STRIPE_WEBHOOK_SECRET));
+    if (path === "/api/stripe/webhook" && request.method === "POST")
+      return webhook(request, env.SKY, env.STRIPE_WEBHOOK_SECRET, stripeMode(stripeKey));
+    if (path === "/api/entitlement" && request.method === "GET")
+      return entitlement(url.searchParams, env.SKY, stripeMode(stripeKey));
     const head = request.method === "HEAD";
     if (!head && request.method !== "GET") return new Response(null, { status: 405 });
     const font = fonts.get(path);

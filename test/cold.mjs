@@ -153,6 +153,54 @@ export async function cold(port) {
             "The land patch must be brighter than the sea patch in terrain alone",
           );
         }
+        if (viewport.width === 1280) {
+          await page.addInitScript(() => {
+            let configuredAt;
+            const replace = Object.getOwnPropertyDescriptor(Element.prototype, "replaceWith").value;
+            HTMLCanvasElement.prototype.replaceWith = function (replacement) {
+              if (this.id === "air") {
+                const context = replacement.getContext("2d");
+                const pixels = context.getImageData(0, 0, replacement.width, replacement.height).data;
+                const colors = new Set();
+                let painted = 0;
+                for (let i = 0; i < pixels.length; i += 4) {
+                  if (!pixels[i + 3]) continue;
+                  painted++;
+                  colors.add((pixels[i] << 16) | (pixels[i + 1] << 8) | pixels[i + 2]);
+                }
+                document.documentElement.dataset.airSwap = JSON.stringify({
+                  fraction: (painted * 4) / pixels.length,
+                  distinct: colors.size,
+                  sameSize: replacement.width === this.width && replacement.height === this.height,
+                  elapsed: performance.now() - configuredAt,
+                });
+              }
+              return replace.call(this, replacement);
+            };
+            const configure = Object.getOwnPropertyDescriptor(GPUCanvasContext.prototype, "configure").value;
+            GPUCanvasContext.prototype.configure = function (options) {
+              configure.call(this, options);
+              configuredAt ??= performance.now();
+              setTimeout(() => options.device.destroy(), 300);
+            };
+          });
+          await page.reload();
+          await page.waitForFunction(() => document.documentElement.dataset.airSwap, null, { timeout: 2000 });
+          const swap = await page.evaluate(() => JSON.parse(document.documentElement.dataset.airSwap));
+          assert.ok(swap.sameSize && swap.fraction > 0.5 && swap.distinct > 20, "blank first Canvas2D frame");
+          assert.ok(swap.elapsed < 2000, "Canvas2D recovery exceeded two seconds");
+          const air = page.locator("#air");
+          assert.deepEqual(await air.boundingBox(), await page.locator("#land").boundingBox());
+          const png = await air.screenshot({
+            omitBackground: true,
+            style: `html, body { background: transparent !important; }
+              body * { visibility: hidden !important; }
+              #air { visibility: visible !important; }`,
+          });
+          const stats = await sample(page, png);
+          assert.ok(stats.fraction > 0.5 && stats.distinct > 20, "recovered Canvas2D frame is blank");
+          console.log(viewport.width, reducedMotion, "repainted after WebGPU device loss");
+        }
         await page.close();
         console.log(viewport.width, reducedMotion, "WebGPU cold load passed");
       }

@@ -50,7 +50,7 @@ const modal = el("modal");
 function open(title, id) {
   set("title", title);
   set("message", "");
-  for (const name of ["search", "options", "payment", "info"]) el(name).hidden = name !== id;
+  for (const name of ["search", "options", "payment", "info", "access"]) el(name).hidden = name !== id;
   modal.showModal();
 }
 el("close").onclick = () => modal.close();
@@ -745,6 +745,7 @@ async function refresh() {
     if (!state.data) data = await get("demo").catch(() => null);
   }
   if (!data && !state.data) {
+    if (modal.open) return;
     open("Map unavailable");
     set("message", "Check your connection and reload the page.");
     return;
@@ -768,11 +769,91 @@ async function refresh() {
     showStatus();
   }
 }
+function checkoutReturn() {
+  if (location.pathname === "/checkout/cancel") {
+    history.replaceState(null, "", "/");
+    open("Checkout cancelled");
+    set("message", "Your saved pins are still on this device.");
+    return;
+  }
+  if (location.pathname !== "/checkout/success") return;
+  const params = new URLSearchParams(location.search);
+  const field = params.has("session_id") ? "session_id" : "token";
+  const query = new URLSearchParams({ [field]: params.get(field) ?? "" });
+  open("Checking access", "access");
+  let timer;
+  const controller = new AbortController();
+  modal.addEventListener(
+    "close",
+    () => {
+      controller.abort();
+      clearTimeout(timer);
+      history.replaceState(null, "", "/");
+      el("magic").removeAttribute("href");
+      el("accessUrl").value = "";
+    },
+    { once: true },
+  );
+  async function check(attempt = 0) {
+    el("retry").hidden = true;
+    set("message", "Checking your plan…");
+    let result;
+    try {
+      const res = await fetch("/api/entitlement?" + query, {
+        cache: "no-store",
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(6000)]),
+      });
+      result = await res.json();
+    } catch {
+      result = { status: "unavailable" };
+    }
+    if (controller.signal.aborted) return;
+    if (result.active && result.token) {
+      const url = new URL("/checkout/success", location.origin);
+      url.searchParams.set("token", result.token);
+      set("title", "Access confirmed");
+      set(
+        "planStatus",
+        result.plan === "season_pass"
+          ? "Your winter pass is active through 30 April 2027."
+          : "Your monthly plan is active.",
+      );
+      el("magic").href = url.href;
+      el("accessUrl").value = url.href;
+      el("accessUrl").onclick = () => el("accessUrl").select();
+      el("confirmed").hidden = false;
+      set("message", "Notification delivery is not yet available.");
+      return;
+    }
+    if (result.status === "pending") {
+      set("title", "Awaiting payment confirmation");
+      set("message", "Keep this page to check again. You do not need to pay again.");
+      if (attempt < 5) {
+        timer = setTimeout(() => check(attempt + 1), 2000);
+        return;
+      }
+    } else {
+      set(
+        "title",
+        result.status === "revoked"
+          ? "Subscription ended"
+          : result.status === "expired"
+            ? "Winter pass expired"
+            : "Access unavailable",
+      );
+      set("message", "Check your link or contact support@clearsky-aurora.uk.");
+    }
+    el("retry").hidden = false;
+  }
+  el("retry").onclick = () => check();
+  void check();
+}
+checkoutReturn();
 const loading = refresh();
 render = await ready;
 if (render && state.data) scrub();
 await loading;
-if (!render) {
+if (!render && !modal.open) {
   open("Map unavailable");
   set("message", "Reload to try again. You can still choose a location and check its forecast.");
 }
@@ -780,8 +861,3 @@ setInterval(refresh, 300000);
 setInterval(() => {
   if (state.data) showStatus();
 }, 60000);
-if (location.pathname.startsWith("/checkout/")) {
-  open(location.pathname.endsWith("success") ? "Test checkout returned" : "Checkout cancelled");
-  set("message", "No charges or alerts. Your saved pins are still on this device.");
-  history.replaceState(null, "", "/");
-}
