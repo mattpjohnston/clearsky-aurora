@@ -243,7 +243,9 @@ export async function grid(demo = false, scheduled = false, previous?: Snapshot)
       ),
   };
 }
-type Snapshot = {
+export type Snapshot = {
+  windObserved?: number | null;
+  source?: string | null;
   start: number;
   mode: string;
   observed: string | null;

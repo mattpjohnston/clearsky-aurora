@@ -264,6 +264,8 @@ main {
   padding: var(--fine) var(--xs);
   border-radius: var(--xs);
   pointer-events: none;
+  -webkit-text-stroke: var(--stroke) var(--sky);
+  paint-order: stroke fill;
 }
 #markers button {
   gap: var(--xs);
@@ -388,15 +390,27 @@ dialog {
 #searchMessage:empty {
   display: none;
 }
+#outlook {
+  text-wrap: pretty;
+}
 #best {
+  align-items: start;
   padding: 0;
-  gap: 0 var(--sm);
-  align-content: center;
+  flex-direction: column;
+  gap: var(--xs);
   border: 0;
+  background: var(--panel);
   color: var(--primary);
-  justify-content: space-between;
+  text-align: start;
+}
+#best:hover {
+  text-decoration: underline;
+}
+#best > span:last-child {
+  display: flex;
+  align-items: baseline;
+  gap: 0 var(--sm);
   flex-wrap: wrap;
-  text-align: left;
 }
 #updates {
   display: flex;
@@ -404,12 +418,6 @@ dialog {
   gap: var(--sm);
   flex-wrap: wrap;
 }
-#chance {
-  width: 100%;
-  color: var(--subtle);
-  font-size: var(--caption);
-}
-
 #bestName {
   font-weight: var(--bold);
   font-size: var(--action);
@@ -682,6 +690,17 @@ input[type="checkbox"] {
   #details {
     gap: var(--xs);
   }
+  #best {
+    position: relative;
+    min-height: calc(var(--lg) * 2 + var(--xs));
+    gap: 0;
+    line-height: var(--tight);
+  }
+  #best::after {
+    content: "";
+    position: absolute;
+    inset: calc(var(--md) / -2) 0;
+  }
   #details #back {
     grid-area: 1/2/3;
     justify-self: end;
@@ -793,6 +812,9 @@ input[type="checkbox"] {
   }
 }
 @media (forced-colors: active) {
+  #thumb {
+    border-color: CanvasText;
+  }
   #legend span:before {
     background: CanvasText;
   }
@@ -811,7 +833,7 @@ input[type="checkbox"] {
   flex-direction: column;
   align-items: stretch;
   gap: var(--xs);
-  padding-block: var(--xs) var(--sm);
+  padding-block: var(--sm);
   border-block: var(--hair) solid var(--line);
   min-width: 0;
 }
@@ -875,7 +897,7 @@ input[type="checkbox"] {
   white-space: nowrap;
 }
 
-#legend span::before,
+#legend span:nth-child(-n + 2)::before,
 #chartKey span::before {
   content: "";
   display: inline-block;
@@ -885,19 +907,22 @@ input[type="checkbox"] {
   background: var(--swatch, var(--aurora));
 }
 
+#legend.quiet span:first-child {
+  --swatch: var(--muted);
+}
+
 #legend span:nth-child(2) {
   --swatch: var(--cloud);
 }
 
-#legend span:nth-child(3) {
-  --swatch: var(--moon);
+#mVal {
+  color: var(--moon);
 }
 
 #legend b {
   font-weight: var(--medium);
   min-width: 4ch;
   text-align: right;
-  color: var(--text);
 }
 
 #legend small {
@@ -962,6 +987,17 @@ input[type="checkbox"] {
   font-size: var(--chart-labels);
 }
 
+#thumb {
+  position: absolute;
+  top: var(--xs);
+  width: var(--md);
+  height: var(--sm);
+  transform: translateX(-50%);
+  background: var(--text);
+  border: var(--hair) solid var(--surface);
+  border-radius: var(--xs);
+  pointer-events: none;
+}
 #hour {
   margin: 0;
   opacity: 0;
@@ -1027,6 +1063,17 @@ input[type="checkbox"] {
   #legend,
   #chartKey {
     font-size: var(--small);
+  }
+
+  #chartKey {
+    gap: var(--xs) var(--md);
+  }
+  #timeline:has(#forecast[aria-pressed="true"]) #chartKey p {
+    flex-basis: 100%;
+  }
+
+  #timeline {
+    padding-block-start: var(--xs);
   }
 
   #legend b {

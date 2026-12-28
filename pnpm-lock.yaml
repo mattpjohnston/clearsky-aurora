@@ -184,6 +184,10 @@ settings:
 importers:
 
   .:
+    dependencies:
+      hono:
+        specifier: ^5.0.6
+        version: 5.0.6
     devDependencies:
       '@axe-core/playwright':
         specifier: ^4.14.1
@@ -1168,6 +1172,10 @@ packages:
     resolution: {integrity: sha512-v8H9jN8c5LfRsefPOHfLctPjjH1+HpsdF+p0GrhuCC7Nnk/Ha51m1+xto9oB172tWyVyQB/1AzucWwVXW7FTwA==}
     engines: {node: ^20.19.0 || >=22.12.0}
 
+  hono@5.0.6:
+    resolution: {integrity: sha512-1mYlei4WmYX7vg/+hN1Ok4MLmC2U6quQBOG4xBfwVIuAzmfWMckdF8N7oNqRNZrsGLF7iuhMvvxt660gf/C5SQ==}
+    engines: {node: '>=22.12.0'}
+
   jiti@2.7.0:
     resolution: {integrity: sha512-AC/7JofJvZGrrneWNaEnJeOLUx+JlGt7tNa0wZiRPT4MY1wmfKjt2+6O2p2uz2+skll8OZZmJMNqeke7kKbNgQ==}
     hasBin: true
@@ -2098,6 +2106,8 @@ snapshots:
   globster@1.0.2:
     dependencies:
       picomatch: 4.0.7
+
+  hono@5.0.6: {}
 
   jiti@2.7.0: {}
 

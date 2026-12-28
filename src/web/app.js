@@ -1,5 +1,6 @@
 import { validateDestination } from "./destination.js";
-import { read, H, darkWindow, outlook, verdict } from "./sky.js";
+import { read, H, darkWindow, ukOutlook, ukPeak, verdict } from "./sky.js";
+import { locations } from "./locations.js";
 import { setup } from "./map.js";
 const el = (id) => document.getElementById(id);
 const paths = {
@@ -37,6 +38,7 @@ const state = { h: 0, replay: false };
 let render,
   series,
   best,
+  clearHours,
   saved = [],
   timer;
 try {
@@ -147,41 +149,30 @@ function showStatus() {
   el("status").classList.toggle("exception", demo || (!frame && !!stale));
   set("freshness", demo ? "These readings are simulated." : label + ".");
 }
-const ukPlaces = (data) => data.places.filter((_, i) => i < 8 || [17, 19, 21, 22, 23].includes(i));
 function measurements(data) {
   const kp = Number(data.kp.toFixed(1));
   set("kp", kp + "/9");
   set("activity", kp >= 5 ? "Storm" : kp >= 4 ? "Active" : kp >= 3 ? "Unsettled" : "Quiet");
-  const peak = Math.round(Math.max(...ukPlaces(data).map((p) => read(data, p.lat, p.lon, 0, false).aurora)));
+  const peak = ukPeak(data);
   set("peak", peak + "%");
   el("peak").classList.toggle("positive", peak > 0);
 }
 function overview(row) {
-  const replay = state.replay;
-  const clear = best.clear;
-  const possible = !replay && best.possible;
+  const { replay } = state;
+  const clear = !replay && best.clearest;
+  const frame = currentFrame();
   set("outlook", replay ? verdict(row) : best.label);
-  el("best").hidden = !possible;
-  if (possible) {
-    set("bestName", best.pin.name);
-    set("chance", pct(clear.aurora) + " aurora probability with " + pct(clear.cloud) + " cloud.");
-    const end = best.until > clear.time ? "–" + time(best.until) : "";
-    set("windowTime", date(clear.time) + " " + time(clear.time) + end + " UTC");
+  el("best").hidden = !clear;
+  if (clear) {
+    set("bestName", best.clearestPin.name);
+    set("windowTime", date(clear.time) + " " + time(clear.time) + " UTC");
   }
-
   set(
     "summary",
-    replay
-      ? state.pin.name + " at " + time(row.time) + " UTC"
-      : possible
-        ? ""
-        : clear
-          ? best.pin.name + " has clear skies at " + time(clear.time) + " UTC on " + date(clear.time) + "."
-          : "",
+    replay ? state.pin.name + " at " + time(row.time) + " UTC" : clear ? "" : "No clear, dark hours in 48h.",
   );
-
-  el("overview").querySelector(".metrics").hidden = replay && !currentFrame();
-  if (!replay || currentFrame()) measurements(currentFrame() ?? state.data);
+  el("overview").querySelector(".metrics").hidden = replay && !frame;
+  if (!replay || frame) measurements(frame ?? state.data);
 }
 function updateDetails() {
   const { pin } = state;
@@ -213,8 +204,8 @@ function plot(ctx, width, height, scale) {
   const spacing = fontSize / 2;
   ctx.font = fontSize + "px Paper Mono";
   const left = ctx.measureText("100%").width + spacing;
-  const right = width - spacing;
-  const top = spacing;
+  const right = width - ctx.measureText("00:00").width / 2;
+  const top = spacing + 2 * scale;
   const bottom = height - 2.5 * fontSize;
   const first = series[0].time;
   const last = series.at(-1).time;
@@ -223,16 +214,18 @@ function plot(ctx, width, height, scale) {
   const cadence = state.replay && currentFrame() ? H / 4 : H;
   const gap = (i) => !i || series[i].time - series[i - 1].time > cadence;
   const colors = chartColors();
-  if (series.every((row) => Math.round(row.aurora) === 0)) colors.aurora = tokenColor("muted");
+  const quiet = series.every((row) => Math.round(row.aurora) === 0);
+  if (quiet) colors.aurora = tokenColor("muted");
+  if (ctx.canvas === el("graph")) el("legend").classList.toggle("quiet", quiet);
 
   ctx.fillStyle = tokenColor("surface");
   ctx.fillRect(0, 0, width, height);
   for (const row of series) {
     if (row.dark < 1) continue;
-    const start = x(Math.max(first, row.time - cadence / 2));
-    const end = x(Math.min(last, row.time + cadence / 2));
+    const start = Math.round(x(Math.max(first, row.time - cadence / 2)));
+    const end = Math.round(x(Math.min(last, row.time + cadence / 2)));
     ctx.fillStyle = tokenColor(row.cloud <= 25 ? "chart-clear" : "chart-dark");
-    ctx.fillRect(start, top, Math.max(2 * scale, end - start), bottom - top);
+    ctx.fillRect(start, top, end - start || (first === last ? scale : 0), bottom - top);
   }
   for (const percent of [0, 50, 100]) {
     ctx.fillStyle = tokenColor("grid");
@@ -251,36 +244,43 @@ function plot(ctx, width, height, scale) {
   const weekday = new Intl.DateTimeFormat("en-GB", { weekday: "short", timeZone: "UTC" });
   const ticks = new Set([first]);
   for (let stamp = Math.ceil(first / step) * step; stamp <= last; stamp += step) ticks.add(stamp);
-  let edge = 0;
-  for (const stamp of ticks) {
-    const justAfterMidnight = stamp % midnight === 0;
-    const day = (state.replay && stamp === first) || justAfterMidnight;
+  for (let stamp = Math.ceil(first / midnight) * midnight; stamp <= last; stamp += midnight) ticks.add(stamp);
+  let timeEdge = 0;
+  let dayEdge = 0;
+  for (const stamp of [...ticks].sort((a, b) => a - b)) {
+    const day = (state.replay && stamp === first) || stamp % midnight === 0;
     const label = stamp === first && !state.replay ? "Now" : time(stamp);
-    const dayLabel = day ? weekday.format(stamp) : "";
-    const center = x(stamp);
-    const half = Math.max(ctx.measureText(dayLabel).width, ctx.measureText(label).width) / 2;
-    const labelX = Math.min(width - half, Math.max(half, center));
+    const center = Math.round(x(stamp));
+    const half = ctx.measureText(label).width / 2;
     ctx.fillStyle = tokenColor("grid");
     ctx.fillRect(center, top, scale, bottom - top);
-    const nextMidnight = (Math.floor(stamp / midnight) + 1) * midnight;
-    if (
-      labelX - half < edge ||
-      (nextMidnight <= last && x(nextMidnight) - center < ctx.measureText("00:00").width + spacing)
-    )
-      continue;
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
     ctx.fillStyle = tokenColor("subtle");
-    ctx.fillText(label, labelX, bottom + spacing);
-    if (dayLabel) ctx.fillText(dayLabel, labelX, bottom + 1.5 * fontSize);
-    edge = labelX + half + spacing;
+    if (center - half >= timeEdge) {
+      ctx.fillText(label, center, bottom + spacing);
+      timeEdge = center + half + spacing;
+    }
+    if (day) {
+      const dayLabel = weekday.format(stamp);
+      const dayHalf = ctx.measureText(dayLabel).width / 2;
+      if (center - dayHalf >= dayEdge) {
+        ctx.fillText(dayLabel, center, bottom + 1.5 * fontSize);
+        dayEdge = center + dayHalf + spacing;
+      }
+    }
   }
 
   const selected = series[state.h];
   const markerSize = 4 * scale;
   if (selected) {
     ctx.fillStyle = tokenColor("subtle");
-    ctx.fillRect(x(selected.time), top, scale, bottom - top);
+    const selectedX = Math.round(x(selected.time));
+    ctx.fillRect(selectedX, top, scale, bottom - top);
+    if (ctx.canvas === el("graph")) {
+      el("thumb").style.left = (selectedX / width) * 100 + "%";
+      el("thumb").hidden = false;
+    }
   }
   for (const key of ["aurora", "cloud"]) {
     ctx.beginPath();
@@ -334,7 +334,7 @@ function scrub(focus = false) {
   reading("mVal", Math.round(row.moon), "%");
   const frame = currentFrame();
   overview(row);
-  set("verdict", verdict(row));
+  set("verdict", !replay && !clearHours ? "No clear, dark hours" : verdict(row));
   parts("reason", time(row.time) + " UTC", pct(row.aurora) + " aurora", pct(row.cloud) + " cloud");
   const noon = new Date(row.time).setUTCHours(12, 0, 0, 0);
   const night = darkWindow(state.pin, row.time < noon - 5 * H ? noon - 24 * H : noon);
@@ -354,7 +354,11 @@ function scrub(focus = false) {
     parts("cloudLayers", "Low " + pct(row.low), "Mid " + pct(row.mid), "High " + pct(row.high));
   showStatus();
   render?.(
-    frame ? { data: frame, h: 0, replay: false, pin: state.pin } : replay ? { ...state, h: h - 72 } : state,
+    frame
+      ? { data: frame, h: 0, replay: false, pin: state.pin }
+      : replay
+        ? { ...state, h: h - 72 }
+        : { ...state, bestPin: best.clearestPin },
     focus,
   );
 }
@@ -364,13 +368,18 @@ function update(focus = false) {
     replay && frames.length
       ? frames.map((frame) => read(frame, pin.lat, pin.lon, 0, false))
       : Array.from({ length: replay ? 73 : 49 }, (_, i) => read(data, pin.lat, pin.lon, i - (replay ? 72 : 0), replay));
+  clearHours = !replay && series.some((row) => row.time < data.start + 48 * H && row.dark >= 1 && row.cloud <= 25);
   el("hour").max = series.length - 1;
   el("hour").disabled = el("play").disabled = series.length === 1;
   el("hour").ariaLabel = currentFrame() ? "Archived frame" : "Hour";
   el("night").hidden = replay;
   set(
     "chartNote",
-    replay ? (currentFrame() ? "Recorded observations" : "Simulated storm") : "Latest aurora reading held",
+    replay
+      ? currentFrame()
+        ? "Recorded observations"
+        : "Simulated storm"
+      : "Aurora shown at its latest reading, not forecast",
   );
   el("target").ariaLabel = pin.name + ", selected place";
   set("target", pin.name);
@@ -392,26 +401,19 @@ function select(pin, focus = false) {
   el("back").focus({ preventScroll: true });
 }
 el("target").onclick = () => select(state.pin, true);
-el("best").onclick = () => {
+function chooseSpell() {
   stop();
-  state.h = (best.clear.time - state.data.start) / H;
-  select(best.pin, true);
-};
+  state.h = (best.clearest.time - state.data.start) / H;
+  select(best.clearestPin, true);
+}
+el("best").onclick = chooseSpell;
 el("back").onclick = () => {
   el("details").hidden = true;
   el("overview").hidden = false;
   el("locate").focus({ preventScroll: true });
 };
 
-const towns = [
-  ["Edinburgh", 55.95, -3.19],
-  ["Aberdeen", 57.15, -2.09],
-  ["Glasgow", 55.86, -4.25],
-  ["Manchester", 53.48, -2.24],
-  ["Cardiff", 51.48, -3.18],
-  ["York", 53.96, -1.08],
-  ["Newcastle", 54.97, -1.61],
-].map(([name, lat, lon]) => ({ name, lat, lon }));
+const towns = [...locations, { name: "Newcastle", lat: 54.97, lon: -1.61 }];
 const searchKey = (name) =>
   name
     .toLowerCase()
@@ -631,7 +633,11 @@ el("export").onclick = () => {
       ? currentFrame()
         ? "Recorded observations"
         : "Simulated 72h replay"
-      : "48h outlook. Latest aurora reading held.   " + date(series[0].time) + " " + time(series[0].time) + " UTC",
+      : "48h outlook. Aurora shown at its latest reading, not forecast.   " +
+          date(series[0].time) +
+          " " +
+          time(series[0].time) +
+          " UTC",
     200,
     1900,
   );
@@ -727,7 +733,10 @@ const get = async (path) => {
   if (!res.ok) throw Error();
   return res.json();
 };
-const ready = setup(select).catch(() => null);
+const ready = setup((pin) => {
+  if (!state.replay && pin.lat === best?.clearestPin?.lat && pin.lon === best.clearestPin.lon) chooseSpell();
+  else select(pin);
+}).catch(() => null);
 async function refresh() {
   let data;
   try {
@@ -749,8 +758,8 @@ async function refresh() {
     el("forecast").click();
   }
   state.data = data;
-  state.pin ??= data.places[0];
-  best = outlook(data, ukPlaces(data));
+  best = ukOutlook(data);
+  state.pin ??= best.clearestPin ?? data.places[0];
   update();
   document.querySelector("header").inert = false;
   document.querySelector("main").inert = false;

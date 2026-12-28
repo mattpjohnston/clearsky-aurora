@@ -6,13 +6,15 @@ import { ogPng } from "./og";
 import { faviconIco } from "./favicon";
 import faviconSvg from "./web/favicon.svg?raw";
 import { grid, latest, archive, solarWind } from "./sky";
-import page from "./web/index.html?raw";
+import { publicPage } from "./pages";
+import report from "./web/report.css?raw";
 import coast from "./coast.json?raw";
 import css from "./web/style.css?raw";
 import app from "./web/app.js?raw";
 import map from "./web/map.js?raw";
 import sky from "./web/sky.js?raw";
 import destination from "./web/destination.js?raw";
+import catalogue from "./web/locations.js?raw";
 import mono from "./web/paper-mono.woff2?inline";
 import sans from "./web/instrument-sans.woff2?inline";
 
@@ -29,9 +31,11 @@ const fonts = new Map([
 ]);
 const assets = new Map([
   ["/app.js", app],
+  ["/report.css", report],
   ["/map.js", map.replace("RELIEF", relief)],
   ["/sky.js", sky],
   ["/destination.js", destination],
+  ["/locations.js", catalogue],
   ["/coast.json", coast],
   ["/style.css", css + "\n/* " + monoLicense + "\n" + sansLicense + " */"],
 ]);
@@ -56,9 +60,9 @@ export default {
     if (path === "/api/bz")
       return Response.json(await solarWind(), { headers: { "Cache-Control": "public, max-age=60" } });
     if (path === "/health") return Response.json({ ok: true, service: "clearsky-aurora" });
+    const snapshot = async () => (await latest(env.SKY).catch(() => undefined)) ?? grid();
     if (path === "/api/grid" || path === "/api/live" || path === "/api/demo") {
-      const data =
-        path === "/api/demo" ? await grid(true) : ((await latest(env.SKY).catch(() => undefined)) ?? (await grid()));
+      const data = path === "/api/demo" ? await grid(true) : await snapshot();
       return Response.json(data, {
         headers: { "Cache-Control": "public, max-age=" + (data.mode === "live" ? 300 : 60) },
       });
@@ -96,10 +100,6 @@ export default {
           "Cache-Control": "public, max-age=0, must-revalidate",
         },
       });
-    if (["/", "/checkout/success", "/checkout/cancel"].includes(path))
-      return new Response(head ? null : page, {
-        headers: { "Content-Type": "text/html; charset=utf-8", "Referrer-Policy": "no-referrer" },
-      });
-    return new Response("Not found", { status: 404 });
+    return publicPage(path, head, snapshot);
   },
 } satisfies ExportedHandler<Env>;

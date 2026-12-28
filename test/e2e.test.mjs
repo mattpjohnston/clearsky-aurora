@@ -537,3 +537,94 @@ await test("solar wind uses valid recent GSM and plasma samples independently", 
     source: null,
   });
 });
+
+import { base, hub, locations, report } from "./reports.mjs";
+await test("discovery publishes every report and only dates real observations", async (t) => {
+  t.mock.method(Date, "now", () => start);
+  const robots = await (await get("/robots.txt")).text();
+  for (const bot of [
+    "Googlebot",
+    "Bingbot",
+    "OAI-SearchBot",
+    "ChatGPT-User",
+    "Claude-SearchBot",
+    "Claude-User",
+    "PerplexityBot",
+    "GPTBot",
+    "ClaudeBot",
+    "Google-Extended",
+    "*",
+  ])
+    assert.ok(robots.includes("User-agent: " + bot + "\nAllow: /\n"));
+  assert.ok(robots.includes("Sitemap: " + base + "/sitemap.xml"));
+  const llms = await get("/llms.txt");
+  assert.equal(llms.status, 200);
+  const index = await llms.text();
+  assert.ok(index.length < 1200);
+  for (const part of [base + hub, "/api/live", "/api/grid", "/api/bz", "NOAA SWPC", "MET Norway"])
+    assert.ok(index.includes(part));
+  const xml = await (await report("/sitemap.xml")).text();
+  assert.equal(xml.match(/<loc>/g).length, 27);
+  for (const path of ["/", hub, ...locations])
+    assert.ok(xml.includes("<loc>" + base + path + "</loc><lastmod>" + new Date(start).toISOString() + "</lastmod>"));
+  assert.doesNotMatch(await (await report("/sitemap.xml", "GET", "demo")).text(), /lastmod/);
+});
+await test("server pages expose real observations, links and structured data without hydration", async (t) => {
+  t.mock.method(Date, "now", () => start);
+  for (const path of ["/", hub, ...locations]) {
+    const head = await report(path, "HEAD");
+    assert.equal(head.status, 200);
+    assert.equal(await head.text(), "");
+    const res = await report(path);
+    assert.equal(res.status, 200);
+    const html = await res.text();
+    assert.ok(html.includes('rel="canonical" href="' + base + path + '"'));
+    for (const tag of [
+      "description",
+      "og:title",
+      "og:type",
+      "og:url",
+      "og:image",
+      "og:description",
+      "twitter:card",
+      "twitter:title",
+      "twitter:description",
+      "twitter:image",
+    ])
+      assert.ok(html.includes('"' + tag + '" content="'));
+    const graph = JSON.parse(html.match(/<script type="application\/ld\+json">(.+?)<\/script>/)[1])["@graph"];
+    assert.deepEqual(
+      graph.map((x) => x["@type"]),
+      ["Organization", "WebSite", "WebPage", path === "/" ? "SoftwareApplication" : "Dataset", "BreadcrumbList"],
+    );
+    assert.equal(graph[2].url, base + path);
+    assert.doesNotMatch(html, /FAQPage/);
+    if (path === "/") continue;
+    assert.doesNotMatch(html, /<script(?! type="application\/ld\+json")/);
+    assert.match(html, /<h1>Can .+?tonight\?<\/h1><p class="answer">Aurora possible/);
+    for (const text of [
+      "<dd>42%</dd>",
+      "<dd>12%</dd>",
+      "<dd>2.7/9</dd>",
+      "Moon illumination",
+      "Astronomical darkness",
+      "Hourly outlook",
+      "2026-12-28 21:58:00 UTC",
+      "NOAA SWPC OVATION",
+      "SOLAR1",
+      "MET Norway Locationforecast 2.0",
+      'href="/"',
+    ])
+      assert.ok(html.includes(text), path + " missing " + text);
+    assert.match(html, /<tbody>.+22:00.+23:00.+00:00/);
+    if (path === hub) for (const link of locations) assert.ok(html.includes('href="' + link + '"'));
+    else {
+      assert.ok(html.includes('href="' + hub + '"'));
+      assert.ok(locations.some((link) => link !== path && html.includes('href="' + link + '"')));
+    }
+  }
+  const outage = await (await report(hub, "GET", "demo")).text();
+  assert.match(outage, /Live readings are unavailable/);
+  assert.doesNotMatch(outage, /<dd>|<tbody>/);
+  assert.equal((await get("/tonight/missing")).status, 404);
+});

@@ -2,6 +2,8 @@
   "extends": "./tsconfig.strict.json",
   "compilerOptions": {
     "target": "ES2022",
+    "jsx": "react-jsx",
+    "jsxImportSource": "hono/jsx",
     "module": "ESNext",
     "moduleResolution": "Bundler",
     "lib": ["ES2022"],
@@ -10,5 +12,5 @@
     "isolatedModules": true,
     "resolveJsonModule": true
   },
-  "include": ["src/**/*.ts", "cloudflare.config.ts", "vite.config.ts", ".cloudflare/types/**/*.d.ts"]
+  "include": ["src/**/*.ts", "src/**/*.tsx", "cloudflare.config.ts", "vite.config.ts", ".cloudflare/types/**/*.d.ts"]
 }

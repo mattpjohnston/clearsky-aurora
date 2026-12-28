@@ -11,15 +11,21 @@ async function sample(page, png, patch) {
       const ctx = canvas.getContext("2d");
       ctx.drawImage(image, 0, 0);
       const pixels = ctx.getImageData(...(patch ?? [0, 0, image.width, image.height])).data;
-      let painted = 0;
+      let painted = 0,
+        light = 0;
       const colors = new Set();
       for (let i = 0; i < pixels.length; i += 4) {
         if (pixels[i + 3] && (pixels[i] || pixels[i + 1] || pixels[i + 2])) {
           painted++;
+          light += 0.2126 * pixels[i] + 0.7152 * pixels[i + 1] + 0.0722 * pixels[i + 2];
           colors.add((pixels[i] << 16) | (pixels[i + 1] << 8) | pixels[i + 2]);
         }
       }
-      return { fraction: (painted * 4) / pixels.length, distinct: colors.size };
+      return {
+        fraction: (painted * 4) / pixels.length,
+        distinct: colors.size,
+        brightness: light / (pixels.length / 4),
+      };
     },
     { base64: png.toString("base64"), patch },
   );
@@ -54,14 +60,16 @@ export async function cold(port) {
         const demo = await (await page.request.get(origin + "/api/demo")).json();
         const now = Date.UTC(2026, 11, 28, 22);
         await page.clock.setFixedTime(now);
+        const checkContrast = viewport.width === 1280 && reducedMotion === "reduce";
+        let cover = 99;
         await page.route("**/api/grid", (route) =>
           route.fulfill({
             json: {
               ...demo,
               start: now,
               mode: "live",
-              field: Array(81 * 39).fill(65),
-              places: demo.places.map((place) => ({ ...place, cloud: Array(49).fill(99) })),
+              field: Array(81 * 39).fill(checkContrast ? 0 : 65),
+              places: demo.places.map((place) => ({ ...place, cloud: Array(49).fill(cover) })),
               observed: new Date(now).toISOString(),
               kpObserved: now,
               metUpdated: now,
@@ -110,6 +118,39 @@ export async function cold(port) {
           assert.ok(
             stats.fraction > 0.5 && stats.distinct > 20,
             `${viewport.width}px ${reducedMotion} #${id} cold-load pixels: ${JSON.stringify(stats)}`,
+          );
+        }
+        if (checkContrast) {
+          const map = page.locator("#map");
+          const { width, height } = await map.boundingBox();
+          const ground = [
+            ["Atlantic west of Scotland", Math.round(width * 0.43), Math.round(height * 0.52)],
+            ["Scottish Highlands", Math.round(width * 0.58), Math.round(height * 0.55)],
+          ];
+          const capture = (style = "") => map.screenshot({ style: "#markers { visibility: hidden; } " + style });
+          const dense = await capture();
+          const terrain = await capture("#air { visibility: hidden; }");
+          cover = 25;
+          await page.reload();
+          await page.locator("#markers button").first().waitFor();
+          await page.waitForFunction(() => performance.now() >= 2000);
+          const thin = await capture();
+          const baseLight = [];
+          for (const [name, x, y] of ground) {
+            const patch = [x, y, 12, 12];
+            const base = await sample(page, terrain, patch);
+            const high = await sample(page, dense, patch);
+            const low = await sample(page, thin, patch);
+            baseLight.push(base.brightness);
+            assert.ok(
+              high.brightness - low.brightness > 45,
+              `${name} cloud contrast: 25% ${low.brightness.toFixed(1)}, 99% ${high.brightness.toFixed(1)}`,
+            );
+            console.log(name, "cloud brightness", low.brightness.toFixed(1), "to", high.brightness.toFixed(1));
+          }
+          assert.ok(
+            baseLight[1] - baseLight[0] > 12,
+            "The land patch must be brighter than the sea patch in terrain alone",
           );
         }
         await page.close();

@@ -1,3 +1,4 @@
+import { report, hub } from "./reports.mjs";
 import { cold } from "./cold.mjs";
 import { createServer } from "vite";
 import { chromium } from "playwright";
@@ -250,6 +251,35 @@ try {
       .first()
       .waitFor();
     await fits();
+    data.field.fill(0);
+    data.places = data.places.map((p) => ({ ...p, cloud: Array(49).fill(p.name === "London" ? 15 : 100) }));
+    await page.reload();
+    await page.getByRole("heading", { name: "No aurora expected in the UK" }).waitFor();
+    assert.equal(await page.locator("#peak").textContent(), "0%");
+    assert.equal(await page.locator("#target").textContent(), "London");
+    await page.getByRole("button", { name: "London (clearest)", exact: true }).waitFor();
+    assert.ok(await page.locator("#thumb").isVisible());
+    await page.getByRole("button", { name: /^Clearest dark spell London / }).click();
+    await page.getByRole("heading", { name: "London", exact: true }).waitFor();
+    assert.equal(await page.locator("#target").textContent(), "London");
+    assert.equal(await page.locator("#cVal").textContent(), "15%");
+    assert.equal(await page.locator("#verdict").textContent(), "Clear skies, no aurora expected");
+    await button("Find a place").click();
+    await page.locator("#code").fill("Cairngorms");
+    await button("Find").click();
+    await page.getByRole("heading", { name: "Cairngorms", exact: true }).waitFor();
+    await page.locator("#verdict").getByText("No clear, dark hours", { exact: true }).waitFor();
+    await fits();
+    await check();
+    for (const path of [hub, "/tonight/edinburgh"]) {
+      const response = await report(path);
+      const body = await response.text();
+      await page.route("**" + path, (route) => route.fulfill({ contentType: "text/html; charset=utf-8", body }));
+      await page.goto("http://localhost:" + port + path);
+      await page.locator("table").waitFor();
+      await check();
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+    }
     assert.deepEqual(errors, []);
     await context.close();
     console.log(width, "passed");
