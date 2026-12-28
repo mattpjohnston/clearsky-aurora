@@ -186,7 +186,7 @@ await test("checkout fixes GBP prices and rejects unsafe redirects and Stripe er
   }
 });
 
-test("POST /api/checkout rejects rk_live_ keys with 503", async () => {
+await test("POST /api/checkout rejects rk_live_ keys with 503", async () => {
   const res = await worker.fetch(
     new Request("https://clearsky-aurora.matthewjohnston89.workers.dev/api/checkout", {
       method: "POST",
@@ -223,7 +223,7 @@ await test("social preview tags, 1200x630 PNG card and favicon", async () => {
   assert.equal(png.headers.get("content-type"), "image/png");
   const bytes = new Uint8Array(await png.arrayBuffer());
   assert.ok(bytes.length > 1000);
-  assert.deepEqual([...bytes.slice(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+  assert.deepEqual(Array.from(bytes.subarray(0, 8)), [137, 80, 78, 71, 13, 10, 26, 10]);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   assert.equal(view.getUint32(16), 1200);
   assert.equal(view.getUint32(20), 630);
@@ -265,10 +265,9 @@ await test("WebGPU cold load paints the land basemap and aurora/cloud overlay", 
           document.getElementById("status")?.textContent?.includes("Live") ||
           document.getElementById("status")?.textContent?.includes("Demo"),
       );
-      await page.waitForTimeout(8000);
-      const stats = await page.evaluate(async () => {
-        const adapter = await navigator.gpu?.requestAdapter();
-        const sample = (id) => {
+      await page.locator("#markers button").first().waitFor();
+      const sample = async (id) =>
+        page.evaluate((id) => {
           const canvas = document.getElementById(id);
           let ctx;
           try {
@@ -289,9 +288,26 @@ await test("WebGPU cold load paints the land basemap and aurora/cloud overlay", 
             colors.add(data[i] + "," + data[i + 1] + "," + data[i + 2]);
           }
           return { readable: true, opaque: opaque / n, colored: colored / n, distinct: colors.size };
-        };
-        return { adapter: !!adapter, land: sample("land"), air: sample("air") };
+        }, id);
+      const initial = await sample("land");
+      assert.ok(initial.opaque > 0.95, "land transparent before device loss");
+      assert.ok(initial.distinct > 20, "coast missing before device loss");
+      // A healthy WebGPU context cannot also be read as 2D. Exercise real device loss after presentation.
+      await page.evaluate(async () => {
+        const canvas = document.getElementById("air");
+        const device = canvas.getContext("webgpu")?.getConfiguration()?.device;
+        if (!device) return;
+        await device.queue.onSubmittedWorkDone();
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        device.destroy();
+        await device.lost;
       });
+      await page.waitForFunction(() => Boolean(document.getElementById("air").getContext("2d")));
+      const stats = {
+        adapter: await page.evaluate(async () => Boolean(await navigator.gpu?.requestAdapter())),
+        land: await sample("land"),
+        air: await sample("air"),
+      };
       assert.equal(stats.adapter, true, "WebGPU adapter missing");
       assert.equal(stats.land.readable, true);
       assert.ok(stats.land.opaque > 0.95, "land transparent on cold load: " + JSON.stringify(stats.land));
@@ -305,4 +321,47 @@ await test("WebGPU cold load paints the land basemap and aurora/cloud overlay", 
     await browser.close();
     await server.close();
   }
+});
+
+await test("the stylesheet loads both local WOFF2 faces by URL", async () => {
+  const css = await (await get("/style.css")).text();
+  assert.doesNotMatch(css, /base64,/i);
+  for (const face of ["paper-mono", "instrument-sans"]) {
+    const path = "/fonts/" + face + ".woff2";
+    assert.ok(css.includes(path));
+    for (const method of ["GET", "HEAD"]) {
+      const response = await worker.fetch(new Request(origin + path, { method }), {});
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("content-type"), "font/woff2");
+      const data = await response.arrayBuffer();
+      if (method === "HEAD") assert.equal(data.byteLength, 0);
+      else assert.equal(new TextDecoder().decode(data.slice(0, 4)), "wOF2");
+    }
+  }
+});
+await test("Bz uses the latest valid GSM reading and drops stale or missing samples", async (t) => {
+  t.mock.method(Date, "now", () => start);
+  const stamp = new Date(start).toISOString().slice(0, 19);
+  const stale = new Date(start - 15 * 60000).toISOString();
+  let primary = true;
+  let backup = true;
+  t.mock.method(globalThis, "fetch", async (url) => {
+    if (url.endsWith("/mag-1-day.json"))
+      return Response.json([
+        ["time_tag", "bz_gsm"],
+        [stamp, primary ? "-4.33" : null],
+        [stale, "1.2"],
+      ]);
+    if (!backup) throw Error("offline");
+    return Response.json([
+      { time_tag: stamp, bz_gsm: 0, active: true },
+      { time_tag: stamp, bz_gsm: 8, active: false },
+    ]);
+  });
+  const bz = async () => (await get("/api/bz")).json();
+  assert.deepEqual(await bz(), { bz: -4.33, observed: start });
+  primary = false;
+  assert.deepEqual(await bz(), { bz: 0, observed: start });
+  backup = false;
+  assert.deepEqual(await bz(), { bz: null, observed: null });
 });

@@ -21,6 +21,7 @@ jobs:
           node-version: 24
       - uses: pnpm/action-setup@v4
       - run: pnpm install --frozen-lockfile
+      - run: pnpm exec playwright install --only-shell chromium
       - run: ./scripts/check
       - name: Check browser changes
         env:
@@ -29,5 +30,4 @@ jobs:
           if [ -n "$BASE" ] && git diff --quiet "$BASE"...HEAD -- src test package.json pnpm-lock.yaml '*.ts' .github/workflows/check.yml; then
             exit 0
           fi
-          pnpm exec playwright install --only-shell chromium
           npm run test:browser

@@ -6,14 +6,12 @@ const paths = {
   bell: "M18 9a6 6 0 0 0-12 0c0 6-3 6-3 8h18c0-2-3-2-3-8M10 20q2 3 4 0",
   info: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 11v5m0-9v.1",
   pin: "M20 10q0 5-8 12Q4 15 4 10a8 8 0 1 1 16 0M15 10a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
-  stars: "m9 4 2 6 6 2-6 2-2 6-2-6-6-2 6-2zM19 2v6m-3-3h6",
   layers: "m2 8 10-5 10 5-10 5zM2 12l10 5 10-5M2 16l10 5 10-5",
   arrow: "M4 12h16m-7-7 7 7-7 7",
   back: "M20 12H4m7-7-7 7 7 7",
   plus: "M4 12h16M12 4v16",
   minus: "M4 12h16",
   compass: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M16 7l-2 7-6 3 2-7z",
-  replay: "M3 4v6h6M3 10a9 9 0 1 1 2 8M12 7v5l3 2",
   play: "M7 4v16l13-8z",
   pause: "M7 4h3v16H7zM15 4h3v16h-3z",
   close: "M5 5l14 14M5 19 19 5",
@@ -57,32 +55,65 @@ function open(title, id) {
 el("close").onclick = () => modal.close();
 el("layers").onclick = () => open("Map layers", "options");
 el("about").onclick = el("status").onclick = () => open("Map information", "info");
+function parts(id, ...labels) {
+  el(id).replaceChildren(
+    ...labels.map((label) => {
+      const span = document.createElement("span");
+      span.textContent = label;
+      return span;
+    }),
+  );
+}
+function reading(id, value, unit) {
+  const field = el(id);
+  field.textContent = value;
+  const suffix = document.createElement("small");
+  suffix.textContent = unit;
+  field.append(suffix);
+}
+function source(id, name, stamp, limit) {
+  const age = Math.floor((Date.now() - stamp) / 60000);
+  const known = Number.isFinite(stamp) && age >= 0;
+  const stale = known && age >= limit;
+  const field = el(id);
+  field.textContent = name + " ";
+  const time = document.createElement("time");
+  time.textContent = known ? (stale ? "Stale " : "") + age + "m ago" : "Age unknown";
+  if (known) time.dateTime = new Date(stamp).toISOString();
+  time.classList.toggle("stale", stale);
+  field.append(time);
+  return stale || !known;
+}
+let magnetic = null;
 function showStatus() {
   const { data, h, replay } = state;
-  const live = data.mode === "live";
-  set(
-    "status",
-    replay
-      ? data.history
-        ? "Archive"
-        : "Demo replay"
-      : data.mode === "stale"
+  const demo = data.mode === "demo";
+  const hasBz = !demo && magnetic?.bz != null && Date.now() - magnetic.observed < 15 * 60000;
+  if (hasBz) reading("bz", magnetic.bz.toFixed(1), "nT");
+  else set("bz", "—");
+  el("ages").hidden = demo;
+  const noaa = Math.min(Date.parse(data.observed), data.kpObserved ?? Infinity, hasBz ? magnetic.observed : Infinity);
+  const oldSolar = !demo && source("noaaAge", "NOAA", noaa, 60);
+  const oldMet = !demo && source("metAge", "MET Norway", data.metUpdated, 180);
+  const stale = data.mode === "stale" || oldMet || oldSolar;
+  const label = replay
+    ? data.history
+      ? "Archive"
+      : "Demo replay"
+    : demo
+      ? "Demo data"
+      : stale
         ? "Stale data"
-        : !live
-          ? "Demo data"
-          : h
-            ? "Projection"
-            : "Live data",
-  );
-  icon(el("status"));
-  el("status").classList.toggle("live", live && !replay);
+        : h
+          ? "Projection"
+          : "Live data";
+  parts("status", label);
+  el("status").classList.toggle("exception", label.startsWith("Demo") || label.startsWith("Stale"));
   set(
     "freshness",
-    data.mode === "stale"
-      ? "Offline. The last readings may be out of date."
-      : live
-        ? "NOAA observation " + data.observed + "."
-        : "Live readings unavailable. All conditions shown are simulated.",
+    demo
+      ? "Live readings unavailable. Conditions are simulated."
+      : (stale ? "Readings may be out of date. " : "") + "NOAA aurora observation " + data.observed + ".",
   );
 }
 function overview() {
@@ -90,56 +121,42 @@ function overview() {
   const places = data.places.filter((_, i) => i < 8 || [17, 19, 21, 22, 23].includes(i));
   start = new Date(data.start).setUTCHours(12, 0, 0, 0);
   if (data.start < start - 5 * H) start -= 24 * H;
-  set("kp", Number(data.kp.toFixed(2)));
-  el("scale").replaceChildren();
-  for (let i = 0; i < 9; i++) {
-    const bar = document.createElement("i");
-    if (i < Math.round(data.kp)) bar.style.background = "var(--mint)";
-    el("scale").append(bar);
-  }
-  set("peak", pct(Math.max(...places.map((p) => read(data, p.lat, p.lon, 0, false).aurora))));
+  set("kp", data.kp.toFixed(2));
+  reading("peak", Math.round(Math.max(...places.map((p) => read(data, p.lat, p.lon, 0, false).aurora))), "%");
   best = places
     .map((p) => ({ p, ...tonight(data, p, start) }))
     .filter((b) => b.clear?.visible > 0)
     .sort((a, b) => b.clear.visible - a.clear.visible)[0];
-  set("bestName", best?.p.name ?? "No clear aurora window");
-  set(
-    "windowTime",
-    best ? time(best.clear.time) + " UTC · " + pct(best.clear.cloud) + " cloud" : "Explore other locations",
-  );
+  set("bestName", best?.p.name ?? "None forecast");
+  if (best) parts("windowTime", time(best.clear.time) + " UTC", pct(best.clear.cloud) + " cloud");
+  else set("windowTime", "");
 }
 function updateDetails() {
   const { pin, data } = state;
   set("place", pin.name);
-  set(
-    "coords",
-    coord(pin) + " · " + (data.mode === "live" ? "Tonight" : data.mode === "stale" ? "Stale data" : "Demo tonight"),
-  );
+  set("coords", coord(pin));
   const { clear, best } = tonight(data, pin, start);
-  set("verdict", clear ? (clear.aurora >= 30 ? "YES" : "MAYBE") : best ? "CLOUD-BLOCKED" : "NO DARKNESS");
-  set(
-    "reason",
-    clear
-      ? time(clear.time) + " UTC · " + pct(clear.aurora) + " aurora · " + pct(clear.cloud) + " cloud"
-      : best
-        ? "Cloud cover exceeds 25% during dark hours."
-        : "No fully dark hour remains tonight.",
-  );
+  set("verdict", clear ? (clear.aurora >= 30 ? "Favourable" : "Possible") : best ? "Cloud blocked" : "No darkness");
+  if (clear) parts("reason", time(clear.time) + " UTC", pct(clear.aurora) + " aurora", pct(clear.cloud) + " cloud");
+  else set("reason", best ? "Cloud cover exceeds 25% during dark hours." : "No fully dark hour remains tonight.");
+  el("reason").classList.toggle("measure", !!clear);
   const night = darkWindow(pin, start);
-  set("night", "Astronomical darkness · " + (night ? night.map(time).join(" to ") + " UTC" : "None"));
+  parts("night", "Astronomical darkness", night ? night.map(time).join(" to ") + " UTC" : "None");
   set(
     "save",
     saved.some((p) => coord(p) === coord(pin)) ? "Remove pin" : saved.length >= 5 ? "Manage pins" : "Save pin",
   );
   icon(el("save"));
 }
-const colors = { moon: "#c19aff", cloud: "#79b4ff", aurora: "#70f3bf" };
+const theme = getComputedStyle(document.documentElement);
+const tokenColor = (key) => theme.getPropertyValue("--" + key).trim();
+const colors = { moon: tokenColor("moon"), cloud: tokenColor("cloud"), aurora: tokenColor("aurora") };
 function chart() {
   const canvas = el("graph");
   const w = (canvas.width = canvas.clientWidth * 2),
     height = (canvas.height = canvas.clientHeight * 2);
   const ctx = canvas.getContext("2d");
-  const count = innerWidth <= 700 ? 4 : 8;
+  const count = innerWidth < 840 ? 4 : 8;
   el("ticks").replaceChildren();
   for (let i = 0; i <= count; i++) {
     const t = document.createElement("span");
@@ -151,23 +168,23 @@ function chart() {
 }
 function plot(ctx, w, height, count, scale) {
   for (let i = 0; i <= count; i++) {
-    ctx.fillStyle = "#ffffff1c";
+    ctx.fillStyle = tokenColor("grid");
     ctx.fillRect((i * w) / count, 0, 2, height);
   }
   for (const [key, color] of Object.entries(colors)) {
+    const size = (key === "moon" ? 6 : 8) * scale;
+    const points = series.map((p, i) => [
+      Math.round(((w - size) * i) / (series.length - 1) + size / 2),
+      Math.round((height - size) * (1 - p[key] / 100) + size / 2),
+    ]);
     ctx.beginPath();
-    series.forEach((p, i) => ctx.lineTo((w * i) / (series.length - 1), height * (0.97 - (0.92 * p[key]) / 100)));
+    for (const [x, y] of points) ctx.lineTo(x, y);
     ctx.strokeStyle = color;
-    ctx.lineWidth = scale * (key === "aurora" ? 4 : 3);
+    ctx.lineWidth = (key === "aurora" ? 4 : 3) * scale;
     ctx.setLineDash(key === "moon" ? [9 * scale, 8 * scale] : []);
     ctx.stroke();
-    ctx.lineTo(w, height);
-    ctx.lineTo(0, height);
-    const gradient = ctx.createLinearGradient(0, 0, 0, height);
-    gradient.addColorStop(0, color + (key === "aurora" ? "66" : "30"));
-    gradient.addColorStop(1, color + "00");
-    ctx.fillStyle = gradient;
-    ctx.fill();
+    ctx.fillStyle = color;
+    for (const [x, y] of points) ctx.fillRect(x - size / 2, y - size / 2, size, size);
   }
 }
 function scrub(focus = false) {
@@ -176,12 +193,12 @@ function scrub(focus = false) {
     row = series[i];
   el("hour").value = i;
   el("needle").style.left = (i / (series.length - 1)) * 100 + "%";
-  set("stamp", (i === 0 && !replay ? "Now · " : date(row.time) + " · ") + time(row.time) + " UTC");
-  el("stamp").style.transform = "translateX(" + (-100 * i) / (series.length - 1) + "%)";
-  el("hour").setAttribute("aria-valuetext", el("stamp").textContent);
-  set("aVal", pct(row.aurora));
-  set("cVal", pct(row.cloud));
-  set("mVal", pct(row.moon));
+  const day = i === 0 && !replay ? "Now" : date(row.time);
+  parts("stamp", day, time(row.time) + " UTC");
+  el("hour").setAttribute("aria-valuetext", day + " " + time(row.time) + " UTC");
+  reading("aVal", Math.round(row.aurora), "%");
+  reading("cVal", Math.round(row.cloud), "%");
+  reading("mVal", Math.round(row.moon), "%");
   showStatus();
   render?.(state, focus);
 }
@@ -213,13 +230,15 @@ function select(pin, focus = false) {
   state.pin = pin;
   el("overview").hidden = true;
   el("details").hidden = false;
-  update(focus || innerWidth <= 700);
+  update(focus || innerWidth < 840);
+  el("back").focus({ preventScroll: true });
 }
 el("target").onclick = () => select(state.pin, true);
 el("best").onclick = () => (best ? select(best.p, true) : el("choose").click());
 el("back").onclick = () => {
   el("details").hidden = true;
   el("overview").hidden = false;
+  el("choose").focus({ preventScroll: true });
 };
 el("choose").onclick = el("locate").onclick = () => {
   open("Find a location", "search");
@@ -277,7 +296,7 @@ el("save").onclick = () => {
   store();
 };
 el("alerts").onclick = () => {
-  open("Dual-gate clear-sky alerts", "payment");
+  open("Clear-sky alerts", "payment");
   el("pins").replaceChildren();
   for (const p of saved.length ? saved : [state.pin]) {
     const label = document.createElement("label"),
@@ -286,7 +305,9 @@ el("alerts").onclick = () => {
     check.checked = true;
     check.name = "pin";
     check.value = coord(p);
-    label.append(check, p.name + " · " + coord(p));
+    const coordinates = document.createElement("code");
+    coordinates.textContent = coord(p);
+    label.append(check, p.name, coordinates);
     el("pins").append(label);
   }
 };
@@ -321,25 +342,25 @@ el("export").onclick = () => {
   canvas.width = 3840;
   canvas.height = 2160;
   const ctx = canvas.getContext("2d");
-  ctx.fillStyle = "#08121f";
+  ctx.fillStyle = tokenColor("surface");
   ctx.fillRect(0, 0, 3840, 2160);
-  ctx.fillStyle = "#70f3bf";
-  ctx.font = "96px Inter";
+  ctx.fillStyle = tokenColor("primary");
+  ctx.font = "96px Instrument Sans";
   ctx.fillText("ClearSky Aurora   /   " + el("status").textContent, 200, 260);
-  ctx.fillStyle = "white";
-  ctx.font = "bold 175px Inter";
+  ctx.fillStyle = tokenColor("text");
+  ctx.font = "bold 175px Instrument Sans";
   ctx.fillText(state.pin.name, 200, 550, 3350);
-  ctx.font = "76px Paper";
+  ctx.font = "76px Paper Mono";
   const row = series[+el("hour").value];
   const rows = [
     coord(state.pin) + "    " + new Date(row.time).toISOString().slice(0, 16).replace("T", " ") + " UTC",
     "",
-    el("night").textContent,
+    Array.from(el("night").children, (s) => s.textContent).join("  "),
     (state.data.mode === "demo" ? "Demo tonight" : state.data.mode === "stale" ? "Stale outlook" : "Tonight") +
-      " · " +
+      "   " +
       el("verdict").textContent +
       "   " +
-      el("reason").textContent,
+      el("reason").innerText.replace(/\n/g, " "),
   ];
   rows.forEach((line, i) => ctx.fillText(line, 200, 740 + i * 155, 3430));
   for (const [i, key] of ["Aurora", "Cloud", "Moon"].entries()) {
@@ -349,24 +370,24 @@ el("export").onclick = () => {
   ctx.save();
   ctx.translate(200, 1320);
   plot(ctx, 3440, 330, 8, 2);
-  ctx.fillStyle = "white";
+  ctx.fillStyle = tokenColor("text");
   ctx.fillRect((3440 * Number(el("hour").value)) / (series.length - 1), 0, 5, 330);
-  ctx.font = "48px Paper";
+  ctx.font = "48px Paper Mono";
   ctx.textAlign = "center";
   for (let i = 0; i <= 8; i++) ctx.fillText(time(series[(i * (series.length - 1)) / 8].time), 430 * i, 1730 - 1320);
   ctx.restore();
-  ctx.fillStyle = "white";
-  ctx.font = "54px Inter";
+  ctx.fillStyle = tokenColor("text");
+  ctx.font = "54px Instrument Sans";
   ctx.fillText(
     el("replay").ariaPressed === "true"
       ? state.data.history
         ? "72h archive"
         : "Simulated 72h replay"
-      : "48h projection · " + date(series[0].time) + " " + time(series[0].time) + " UTC",
+      : "48h projection   " + date(series[0].time) + " " + time(series[0].time) + " UTC",
     200,
     1900,
   );
-  ctx.fillText(el("source").textContent, 200, 2030);
+  ctx.fillText(Array.from(el("source").children, (s) => s.textContent).join("    "), 200, 2030);
   const a = document.createElement("a");
   a.download = "ClearSky-Aurora.png";
   a.href = canvas.toDataURL();
@@ -379,6 +400,9 @@ function stop() {
   icon(el("play"), "play");
   el("play").ariaLabel = "Play";
 }
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) stop();
+});
 el("play").onclick = () => {
   if (timer) return stop();
   set("play", "");
@@ -418,10 +442,15 @@ async function refresh() {
     const [data, history] = await Promise.all([get("grid"), get("history").catch(() => ({}))]);
     if (data.mode === "live" && Array.from({ length: 73 }, (_, i) => history[data.start - i * H]).every(Boolean))
       data.history = history;
+    if (data.mode === "demo" && state.data.mode !== "demo") throw Error("Live feeds unavailable");
     state.data = data;
     state.pin = data.places.find((p) => coord(p) === coord(state.pin)) ?? state.pin;
     overview();
     update();
+    if (data.mode === "live") {
+      magnetic = await get("bz").catch(() => null);
+      showStatus();
+    }
   } catch {
     if (state.data.mode === "live") state.data.mode = "stale";
     showStatus();
@@ -449,6 +478,7 @@ else {
 }
 void refresh();
 setInterval(refresh, 300000);
+setInterval(showStatus, 60000);
 if (location.pathname.startsWith("/checkout/")) {
   open(location.pathname.endsWith("success") ? "Test checkout returned" : "Checkout cancelled");
   set("message", "No charges or alerts. Your saved pins are still on this device.");

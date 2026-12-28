@@ -38,7 +38,7 @@ export async function checkout(req: Request, key?: string) {
     "line_items[0][price_data][currency]": "gbp",
     "line_items[0][price_data][unit_amount]": monthly ? "500" : "900",
     "line_items[0][price_data][product_data][name]":
-      "ClearSky Aurora · " + (monthly ? "Monthly alerts" : "Winter 2026/27 Season Pass"),
+      "ClearSky Aurora " + (monthly ? "Monthly alerts" : "Winter 2026/27 Season Pass"),
     "metadata[plan]": plan,
     "metadata[pins]": pins.join(";"),
     "metadata[channel]": channel,

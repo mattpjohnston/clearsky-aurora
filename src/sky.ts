@@ -42,8 +42,44 @@ function percent(n: unknown): n is number {
   return typeof n === "number" && n >= 0 && n <= 100;
 }
 function fresh(date: string, now: number, limit: number) {
-  const age = now - Date.parse(date);
+  const age = now - utc(date);
   return age >= -600000 && age < limit;
+}
+function utc(value: string) {
+  return Date.parse(/[zZ]|[+-]\d\d:\d\d$/.test(value) ? value : value.replace(" ", "T") + "Z");
+}
+export async function magneticField() {
+  const base = "https://services.swpc.noaa.gov/";
+  const deadline = AbortSignal.timeout(3200);
+  for (const path of ["products/solar-wind/mag-1-day.json", "json/rtsw/rtsw_mag_1m.json"]) {
+    try {
+      const rows = await read(base + path, 60, deadline);
+      if (!Array.isArray(rows)) continue;
+      const column = Array.isArray(rows[0]) ? rows[0].indexOf("bz_gsm") : -1;
+      let latest = null;
+      for (const row of rows) {
+        if (!row || row.active === false || row.overall_quality > 0) continue;
+        const value = Array.isArray(row) ? row[column] : row.bz_gsm;
+        const time = Array.isArray(row) ? row[0] : row.time_tag;
+        if (typeof time !== "string" || !(typeof value === "number" || (typeof value === "string" && value.trim())))
+          continue;
+        const observed = utc(time),
+          bz = Number(value);
+        if (
+          Number.isFinite(bz) &&
+          Math.abs(bz) < 1000 &&
+          observed <= Date.now() &&
+          observed > Date.now() - 15 * 60000 &&
+          (!latest || observed > latest.observed)
+        )
+          latest = { bz, observed };
+      }
+      if (latest) return latest;
+    } catch {
+      if (deadline.aborted) break;
+    }
+  }
+  return { bz: null, observed: null };
 }
 async function noaa(now: number, signal: AbortSignal) {
   const root = "https://services.swpc.noaa.gov/json/";
@@ -66,7 +102,7 @@ async function noaa(now: number, signal: AbortSignal) {
     if (lon >= -35 && lon <= 45 && y >= 40 && y <= 78) field[(y - 40) * 81 + lon + 35] = p;
   }
   if (field.includes(-1)) throw Error();
-  return { field, kp: latest.estimated_kp, observed: map["Observation Time"] };
+  return { field, kp: latest.estimated_kp, observed: map["Observation Time"], kpObserved: utc(latest.time_tag) };
 }
 async function clouds(lat: number, lon: number, start: number, signal: AbortSignal) {
   const data = (await read(
@@ -74,16 +110,21 @@ async function clouds(lat: number, lon: number, start: number, signal: AbortSign
     3600,
     signal,
   )) as {
-    properties: { timeseries: { time: string; data: { instant: { details: { cloud_area_fraction: number } } } }[] };
+    properties: {
+      meta?: { updated_at?: string };
+      timeseries: { time: string; data: { instant: { details: { cloud_area_fraction: number } } } }[];
+    };
   };
   const series = new Map(
     data.properties.timeseries.map((row) => [Date.parse(row.time), row.data.instant.details.cloud_area_fraction]),
   );
-  return Array.from({ length: 49 }, (_, i) => {
+  const updated = data.properties.meta?.updated_at;
+  const cloud = Array.from({ length: 49 }, (_, i) => {
     const p = series.get(start + i * hour);
     if (!percent(p)) throw Error();
     return Math.round(p);
   });
+  return { cloud, updated: updated ? Date.parse(updated) : null };
 }
 const lattice = places.slice();
 for (let i = 0; i < 96; i++) {
@@ -104,28 +145,33 @@ export async function grid(demo = false, scheduled = false, previous?: Snapshot)
       ...(await Promise.all(
         batch.map(async ([name, lat, lon], j) => {
           const prior = previous?.start === start ? previous.places[i + j] : null;
-          const cloud =
+          const sample =
             prior?.lat === lat && prior.lon === lon
-              ? prior.cloud
+              ? prior
               : demo || signal.aborted
                 ? null
                 : await clouds(lat, lon, start, signal).catch(() => null);
-          return { name, lat, lon, cloud };
+          return { name, lat, lon, cloud: sample?.cloud, updated: sample?.updated };
         }),
       )),
     );
   }
   const solar = await space;
   const live = solar && samples.slice(0, places.length).every((s) => s.cloud);
+  const updates = samples.filter((s) => s.cloud).map((s) => s.updated ?? NaN);
+  const oldest = Math.min(...updates);
   return {
     start,
+    kpObserved: live ? solar.kpObserved : null,
+    metUpdated: live && Number.isFinite(oldest) ? oldest : null,
     mode: live ? "live" : "demo",
     kp: live ? solar.kp : 5.33,
     observed: live ? solar.observed : null,
     field: live ? solar.field : null,
     places: samples
       .filter((s, i) => i < places.length || s.cloud)
-      .map(({ name, lat, lon, cloud }, i) => ({
+      .map(({ name, lat, lon, cloud, updated }, i) => ({
+        updated: live ? (updated ?? null) : null,
         name,
         lat,
         lon,
@@ -139,7 +185,7 @@ export async function grid(demo = false, scheduled = false, previous?: Snapshot)
 
 type Snapshot = {
   start: number;
-  places: { name: string; lat: number; lon: number; cloud: number[] }[];
+  places: { name: string; lat: number; lon: number; updated: number | null; cloud: number[] }[];
   kp: number;
   observed: string | null;
   field: number[] | null;

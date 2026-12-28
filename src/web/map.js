@@ -104,9 +104,10 @@ function atmosphere(data, h, replay, w, height, at) {
         100;
       const green = show ? Math.sqrt(v) * shape[offset + 1] : 0;
       const violet = show ? Math.sqrt(raw) * shape[offset + 2] * (1 - clamp(green)) : 0;
-      buf[k] = green * 27 + violet * 119 + deck * 72;
-      buf[k + 1] = green * 270 + violet * 63 + deck * 93;
-      buf[k + 2] = green * 185 + violet * 255 + deck * 121;
+      const grain = (noise[(i & 255) + ((j & 255) << 8)] - 0.5) * 9;
+      buf[k] = grain + green * 27 + violet * 119 + deck * 72;
+      buf[k + 1] = grain + green * 270 + violet * 63 + deck * 93;
+      buf[k + 2] = grain + green * 185 + violet * 255 + deck * 121;
       buf[k + 3] = 255;
     }
   }
@@ -180,7 +181,7 @@ async function renderer(onFallback) {
       fallback = canvas2d();
       return fallback;
     };
-    device.lost.then(() => {
+    void device.lost.then(() => {
       if (dead) return;
       const paint = paint2d();
       if (latest) paint(latest);
@@ -239,9 +240,9 @@ export async function setup(select) {
     const dpr = Math.min(2, devicePixelRatio);
     land.width = w * dpr;
     land.height = height * dpr;
-    scale = Math.max(7.5, (height - 160) / 48) * zoom;
-    cx = w * (w < 700 ? 0.56 : 0.55) + dx;
-    cy = (height - 170) * 0.51 + merc(61.5) * scale + dy;
+    scale = Math.max(5, height / 48) * zoom;
+    cx = w * (w < 840 ? 0.54 : 0.55) + dx;
+    cy = height * 0.51 + merc(61.5) * scale + dy;
     const ctx = land.getContext("2d");
     ctx.scale(dpr, dpr);
     ctx.fillStyle = "#050d19";
@@ -291,8 +292,12 @@ export async function setup(select) {
   function label(name, lat, lon, spot, active) {
     const west = ["Donegal", "Snowdonia", "Orkney", "Abisko", "Brecon Beacons", "Lewis"].includes(name);
     const item = document.createElement(spot ? "button" : "span");
-    item.textContent = name;
-    item.style.left = x(lon) + (spot ? (west ? 3 : -3) : 0) + "px";
+    if (spot) {
+      const caption = document.createElement("b");
+      caption.textContent = name;
+      item.append(caption);
+    } else item.textContent = name;
+    item.style.left = x(lon) + (spot ? (west ? 4 : -4) : 0) + "px";
     item.style.top = y(lat) + "px";
     if (spot) {
       item.classList.toggle("west", west);
@@ -303,13 +308,18 @@ export async function setup(select) {
     return item;
   }
   function refreshMarkers() {
-    const occupied = [];
+    const bounds = map.getBoundingClientRect();
+    const occupied = ["tools", "panel", "key", "target"]
+      .map((id) => el(id).getBoundingClientRect())
+      .filter((r) => r.width > 0);
     function fits(item) {
       const r = item.getBoundingClientRect();
       if (
-        occupied.some(
-          (b) => b.left < r.right + 4 && b.right > r.left - 4 && b.top < r.bottom - 7 && b.bottom > r.top + 7,
-        )
+        r.left < bounds.left ||
+        r.right > bounds.right ||
+        r.top < bounds.top ||
+        r.bottom > bounds.bottom ||
+        occupied.some((b) => b.left < r.right + 4 && b.right > r.left - 4 && b.top < r.bottom && b.bottom > r.top)
       ) {
         item.remove();
         return false;
@@ -395,7 +405,9 @@ export async function setup(select) {
       refresh();
     };
   el("options").onchange = refresh;
-  window.addEventListener("resize", refresh);
+  new ResizeObserver(() => {
+    if (data) refresh();
+  }).observe(map);
   base();
   // The first WebGPU present can drop the land bitmap painted before it. Repaint once that frame has landed.
   repaintLand = () => base();
@@ -408,8 +420,8 @@ export async function setup(select) {
     const moved = pin !== state.pin || focus;
     ({ data, h, replay, pin } = state);
     if (focus) {
-      dx = (w <= 700 ? 0.47 : 0.6) * w - x(pin.lon) + dx;
-      dy = (height - 180) * (w <= 700 ? 0.79 : 0.58) - y(pin.lat) + dy;
+      dx = (w < 840 ? 0.45 : 0.62) * w - x(pin.lon) + dx;
+      dy = height * 0.56 - y(pin.lat) + dy;
       base();
     }
     if (moved) refreshMarkers();
