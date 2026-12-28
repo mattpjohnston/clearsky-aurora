@@ -25,7 +25,7 @@ await test("GET /health returns ok JSON", async () => {
 });
 
 import * as fc from "fast-check";
-import { read, tonight, effectiveCloud, H } from "../src/web/sky.js";
+import { read, tonight, effectiveCloud, outlook, H } from "../src/web/sky.js";
 const origin = "https://example.test";
 const get = (path, env = {}) => worker.fetch(new Request(origin + path), env);
 const post = (body, key) =>
@@ -43,7 +43,7 @@ await test("the map and checkout returns serve working entry points", async () =
     assert.match(page, /src="\/app.js"/);
     assert.match(page, /MET Norway/);
   }
-  for (const path of ["/app.js", "/map.js", "/sky.js", "/style.css", "/coast.json"]) {
+  for (const path of ["/app.js", "/map.js", "/sky.js", "/destination.js", "/style.css", "/coast.json"]) {
     const res = await get(path);
     assert.equal(res.status, 200);
     assert.doesNotMatch(await res.text(), /\b(?:PHOTO|MONO|SANS|RELIEF)\b/);
@@ -65,6 +65,20 @@ const pin = { lat: 57, lon: -3 };
 function forecast(probability, cloud) {
   return { start, field: Array(81 * 39).fill(probability), places: [{ ...pin, cloud: Array(49).fill(cloud) }] };
 }
+await test("the UK outlook distinguishes darkness, cloud and aurora independently", () => {
+  const quiet = forecast(0, 25);
+  assert.equal(outlook(quiet, quiet.places).label, "Clear skies, no aurora expected");
+  const cloudy = forecast(70, 26);
+  assert.equal(outlook(cloudy, cloudy.places).label, "Cloud all night");
+  const summer = { ...forecast(90, 0), start: Date.UTC(2026, 5, 21) };
+  assert.equal(outlook(summer, summer.places).label, "No full darkness");
+  const opening = forecast(45, 99);
+  opening.places[0].cloud[24] = 25;
+  const result = outlook(opening, opening.places);
+  assert.equal(result.label, "Aurora possible");
+  assert.equal(result.clear.time, start + 24 * H);
+  assert.equal(result.pin, opening.places[0]);
+});
 await test("darkness and cloud cannot increase the chance of seeing aurora", async () => {
   await fc.assert(
     fc.property(
@@ -208,22 +222,42 @@ await test("scheduled ingestion archives quarter-hour snapshots, retains hourly 
   await run();
   assert.deepEqual(await history(), frames, "a feed outage must leave a gap");
 });
+const alertSettings = {
+  plan: "season_pass",
+  pins: ["57,-3"],
+  channel: "Email",
+  destination: "person@example.test",
+};
 await test("invalid plans, coordinates, thresholds and non-test configuration never reach Stripe", async (t) => {
   const network = t.mock.method(globalThis, "fetch", async () => {
     throw Error();
   });
-  const plan = "season_pass";
   for (const fields of [
     { plan: "other" },
     { cloud: 26 },
     { aurora: 101 },
     { pins: ["95,3"] },
     { pins: Array(6).fill("57,-3") },
+    { pins: [] },
     { channel: "other" },
+    { destination: undefined },
+    { destination: "person" },
+    { channel: "Pushover", destination: "short" },
+    { channel: "Telegram", destination: "username" },
+    { channel: "Webhook", destination: "http://example.test/hook" },
+    { channel: "Webhook", destination: "https://user:password@example.test/hook" },
+    { channel: "Webhook", destination: "https://example.test/" + "x".repeat(500) },
   ]) {
-    assert.equal((await post({ plan, ...fields })).status, 400);
+    assert.equal((await post({ ...alertSettings, ...fields }, "sk_test_" + crypto.randomUUID())).status, 400);
   }
-  for (const key of [undefined, "not-test", "sk_test_"]) assert.equal((await post({ plan }, key)).status, 503);
+  for (const key of [
+    undefined,
+    "not-test",
+    "sk_test_",
+    "rk_test_" + crypto.randomUUID(),
+    "sk_live_" + crypto.randomUUID(),
+  ])
+    assert.equal((await post(alertSettings, key)).status, 503);
   assert.equal(network.mock.callCount(), 0);
 });
 await test("checkout fixes GBP prices and rejects unsafe redirects and Stripe errors", async (t) => {
@@ -245,7 +279,7 @@ await test("checkout fixes GBP prices and rejects unsafe redirects and Stripe er
     ["season_pass", "900", "payment"],
     ["monthly_alerts", "500", "subscription"],
   ]) {
-    const result = await post({ plan, amount: 1, pins: ["57,-3"] }, key);
+    const result = await post({ ...alertSettings, plan, amount: 1 }, key);
     assert.deepEqual(await result.json(), { url });
     const [endpoint, body] = calls.at(-1);
     assert.equal(endpoint, "https://api.stripe.com/v1/checkout/sessions");
@@ -257,9 +291,29 @@ await test("checkout fixes GBP prices and rejects unsafe redirects and Stripe er
     assert.equal(body.get("cancel_url"), origin + "/checkout/cancel");
   }
   for (let i = 0; i < 3; i++) {
-    const response = await post({ plan: "season_pass" }, key);
+    const response = await post(alertSettings, key);
     assert.equal(response.status, 502);
     assert.doesNotMatch(await response.text(), /private failure/);
+  }
+});
+
+await test("checkout attaches valid destinations for every alert channel", async (t) => {
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (_, options) => {
+    calls.push(options.body);
+    return Response.json({ url: "https://checkout.stripe.com/test", livemode: false });
+  });
+  for (const [channel, destination] of [
+    ["Email", "person+sky@example.test"],
+    ["Pushover", "x".repeat(30)],
+    ["Telegram", "@clear_skies"],
+    ["Webhook", "https://example.test/hook"],
+  ]) {
+    const key = "sk_test_" + crypto.randomUUID();
+    const response = await post({ ...alertSettings, channel, destination: " " + destination + " " }, key);
+    assert.equal(response.status, 200);
+    assert.equal(calls.at(-1).get("metadata[channel]"), channel);
+    assert.equal(calls.at(-1).get("metadata[destination]"), destination);
   }
 });
 
@@ -268,7 +322,7 @@ await test("POST /api/checkout rejects rk_live_ keys with 503", async () => {
     new Request("https://clearsky-aurora.matthewjohnston89.workers.dev/api/checkout", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ plan: "season_pass", pins: ["57.08,-3.67"], channel: "Email", aurora: 30, cloud: 25 }),
+      body: JSON.stringify({ ...alertSettings, pins: ["57.08,-3.67"], aurora: 30, cloud: 25 }),
     }),
     { STRIPE_TEST_SECRET_KEY: "rk_live_forbidden_key_12345" },
   );

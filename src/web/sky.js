@@ -78,3 +78,34 @@ export function tonight(data, pin, start, hours = 24) {
   }
   return { best, clear };
 }
+
+// Treat probabilities that display as 0% consistently with the reading.
+export function verdict(row) {
+  if (!row || row.dark < 1) return "No full darkness";
+  if (row.cloud > 25) return "Cloud blocked";
+  if (Math.round(row.aurora) === 0) return "Clear skies, no aurora expected";
+  return "Aurora possible";
+}
+export function outlook(data, places) {
+  let darkest, clear, pin;
+  for (const place of places) {
+    const candidate = tonight(data, place, data.start, 48);
+    darkest ??= candidate.best;
+    const row = candidate.clear;
+    if (row && (!clear || row.visible > clear.visible || (row.visible === clear.visible && row.time < clear.time))) {
+      clear = row;
+      pin = place;
+    }
+  }
+  if (!clear) return { label: darkest ? "Cloud all night" : "No full darkness" };
+  const possible = Math.round(clear.aurora) > 0;
+  let until = clear.time;
+  if (possible) {
+    for (let h = (clear.time - data.start) / H + 1; h < 48; h++) {
+      const row = read(data, pin.lat, pin.lon, h, false);
+      if (row.dark < 1 || row.cloud > 25 || Math.round(row.aurora) === 0) break;
+      until = row.time;
+    }
+  }
+  return { label: verdict(clear), pin, clear, possible, until };
+}

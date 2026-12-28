@@ -12,6 +12,7 @@ import css from "./web/style.css?raw";
 import app from "./web/app.js?raw";
 import map from "./web/map.js?raw";
 import sky from "./web/sky.js?raw";
+import destination from "./web/destination.js?raw";
 import mono from "./web/paper-mono.woff2?inline";
 import sans from "./web/instrument-sans.woff2?inline";
 
@@ -30,6 +31,7 @@ const assets = new Map([
   ["/app.js", app],
   ["/map.js", map.replace("RELIEF", relief)],
   ["/sky.js", sky],
+  ["/destination.js", destination],
   ["/coast.json", coast],
   ["/style.css", css + "\n/* " + monoLicense + "\n" + sansLicense + " */"],
 ]);

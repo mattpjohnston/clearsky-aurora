@@ -42,7 +42,7 @@ function atmosphere(data, h, replay, w, height, at) {
   const origin = at(0, 0);
   const key = [W, Y, ...origin, ...at(w, height)].join();
   const changed = texture?.key !== key;
-  if (changed) texture = { key, shape: new Float32Array(W * Y * 3), pixels: new ImageData(W, Y) };
+  if (changed) texture = { key, shape: new Float32Array(W * Y * 2), pixels: new ImageData(W, Y) };
   const { shape, pixels } = texture,
     buf = pixels.data;
   const step = 16,
@@ -73,7 +73,7 @@ function atmosphere(data, h, replay, w, height, at) {
         p = s[f + 1];
       const v = ((l.visible * (1 - a) + m.visible * a) * (1 - b) + (o.visible * (1 - a) + p.visible * a) * b) / 100;
       const c = ((l.cloud * (1 - a) + m.cloud * a) * (1 - b) + (o.cloud * (1 - a) + p.cloud * a) * b) / 100;
-      const offset = (j * W + i) * 3;
+      const offset = (j * W + i) * 2;
       if (changed) {
         const x = longitudes[i] * 0.2;
         const bend = fog(x * 0.63, y * 0.6);
@@ -91,24 +91,20 @@ function atmosphere(data, h, replay, w, height, at) {
           0.42 * Math.exp(-Math.abs(z + 2) * 2.2);
         const rays = 0.46 + 0.4 * n(x * 13 + z * 0.5, y * 0.7) + 0.28 * n(x * 48 + z * 2, y);
         shape[offset] = grain;
-        shape[offset + 1] = rays * (ribbon * 2.3 + grain * 0.82);
-        shape[offset + 2] =
-          (0.35 + grain) *
-          rays *
-          (0.93 * ribbon + 1.25 * Math.exp(-Math.abs(z - 3) * 0.6) + 0.74 * Math.exp(-Math.abs(z + 2.4) * 0.86));
+        shape[offset + 1] = clamp(rays * (ribbon + grain * 0.4));
       }
-      const deck = clouds ? clamp((shape[offset] + c * 0.31 - 0.62) * 2) * c * 0.39 : 0;
-      const raw =
-        ((l.aurora * l.dark * (1 - a) + m.aurora * m.dark * a) * (1 - b) +
-          (o.aurora * o.dark * (1 - a) + p.aurora * p.dark * a) * b) /
-        100;
-      const green = show ? Math.sqrt(v) * shape[offset + 1] : 0;
-      const violet = show ? Math.sqrt(raw * (1 - c)) * shape[offset + 2] * (1 - clamp(green)) : 0;
-      const grain = (noise[(i & 255) + ((j & 255) << 8)] - 0.5) * 9;
-      buf[k] = grain + green * 27 + violet * 119 + deck * 72;
-      buf[k + 1] = grain + green * 270 + violet * 63 + deck * 93;
-      buf[k + 2] = grain + green * 185 + violet * 255 + deck * 121;
-      buf[k + 3] = 255;
+      const deck = clouds ? c * (0.12 + 0.5 * clamp((shape[offset] - 0.3) * 2)) : 0;
+      const aurora = show ? v * shape[offset + 1] : 0;
+      const grain = 2 + noise[(i & 255) + ((j & 255) << 8)] * 5;
+      const red = grain + aurora * 46 + deck * 47;
+      const green = grain + aurora * 232 + deck * 103;
+      const blue = grain + aurora * 154 + deck * 166;
+      const alpha = Math.max(green, blue, 1);
+      // Store straight alpha for ImageData. WebGPU premultiplies in the shader.
+      buf[k] = (255 * red) / alpha;
+      buf[k + 1] = (255 * green) / alpha;
+      buf[k + 2] = (255 * blue) / alpha;
+      buf[k + 3] = alpha;
     }
   }
   return pixels;
@@ -146,7 +142,8 @@ async function renderer(onFallback) {
  @fragment fn fragment(@builtin(position) pos:vec4f)->@location(0) vec4f{
  let c=textureLoad(field,vec2i(pos.xy),0);
  let light=sin(pos.x*.046+sin(pos.y*.034+time)+time*1.6);
- return vec4f(c.rgb*(1.+light*.14*max(0.,c.g-c.r)*2.),1.);
+  let shimmer=light*.08*max(0.,c.g-c.b);
+ return vec4f(clamp(c.rgb*(1.+shimmer),vec3f(0.),vec3f(1.))*c.a,c.a);
  }`,
     });
     const pipeline = await device.createRenderPipelineAsync({
@@ -214,9 +211,8 @@ async function renderer(onFallback) {
           });
         }
         device.queue.writeTexture({ texture }, pixels.data, { bytesPerRow: width * 4 }, [width, height]);
-        draw(performance.now());
-        // Present again after Chromium has applied the new backing dimensions.
-        if (resized && motion.matches && !fallback) frame = requestAnimationFrame(draw);
+        // The first presentation must use the configured dimensions in a browser frame.
+        frame = requestAnimationFrame(draw);
       } catch {
         recover();
       } finally {
@@ -252,13 +248,17 @@ export async function setup(select) {
     w = map.clientWidth;
     height = map.clientHeight;
     const dpr = Math.min(2, devicePixelRatio);
-    land.width = w * dpr;
-    land.height = height * dpr;
-    scale = Math.max(5, height / 48) * zoom;
-    cx = w * (w < 840 ? 0.54 : 0.55) + dx;
-    cy = height * 0.51 + merc(61.5) * scale + dy;
+    const width = Math.round(w * dpr);
+    const rows = Math.round(height * dpr);
+    if (land.width !== width || land.height !== rows) {
+      land.width = width;
+      land.height = rows;
+    }
+    scale = Math.max(5, height / 45) * zoom;
+    cx = w * (w < 840 ? 0.6 : 0.58) + dx;
+    cy = height * 0.51 + merc(58.8) * scale + dy;
     const ctx = land.getContext("2d", { willReadFrequently: true });
-    ctx.scale(dpr, dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = "#050d19";
     ctx.fillRect(0, 0, w, height);
     ctx.strokeStyle = "#698cb31c";
@@ -322,6 +322,7 @@ export async function setup(select) {
     return item;
   }
   function refreshMarkers() {
+    el("reset").hidden = zoom === 1 && dx === 0 && dy === 0;
     const bounds = map.getBoundingClientRect();
     const occupied = ["tools", "panel", "key", "target"]
       .map((id) => el(id).getBoundingClientRect())
@@ -373,6 +374,7 @@ export async function setup(select) {
     paint(pixels);
   }
   function refresh() {
+    if (!data) return;
     cancelAnimationFrame(frame);
     frame = requestAnimationFrame(() => {
       base();
@@ -397,7 +399,8 @@ export async function setup(select) {
     map.style.transform = "";
     refresh();
     if (Math.hypot(e.clientX - drag[0], e.clientY - drag[1]) < 5) {
-      const [lat, lon] = at(e.clientX, e.clientY - map.getBoundingClientRect().top);
+      const bounds = map.getBoundingClientRect();
+      const [lat, lon] = at(e.clientX - bounds.left, e.clientY - bounds.top);
       select({ lat, lon, name: "Dropped pin" });
     }
     drag = null;
@@ -423,23 +426,20 @@ export async function setup(select) {
   new ResizeObserver(() => {
     if (data) refresh();
   }).observe(map);
+  repaintLand = refresh;
+  land.addEventListener("contextrestored", refresh);
   base();
-  // The first WebGPU present can drop the land bitmap painted before it. Repaint once that frame has landed.
-  repaintLand = () => base();
-  requestAnimationFrame(() => {
-    requestAnimationFrame(() => base());
-  });
-  setTimeout(() => base(), 250);
-  setTimeout(() => base(), 1000);
   return (state, focus = false) => {
     const moved = pin !== state.pin || focus;
     ({ data, h, replay, pin } = state);
+    const resized = w !== map.clientWidth || height !== map.clientHeight;
+    if (resized) base();
     if (focus) {
       dx = (w < 840 ? 0.45 : 0.62) * w - x(pin.lon) + dx;
       dy = height * 0.56 - y(pin.lat) + dy;
       base();
     }
-    if (moved) refreshMarkers();
+    if (moved || resized) refreshMarkers();
     redraw();
   };
 }

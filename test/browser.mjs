@@ -10,12 +10,13 @@ await server.listen();
 const browser = await chromium.launch(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : {});
 try {
   for (const [width, height] of [
-    [1440, 900],
-    [1280, 800],
     [390, 844],
+    [1280, 800],
+    [1440, 900],
   ]) {
     const context = await browser.newContext({ viewport: { width, height } });
     const page = await context.newPage();
+
     const errors = [];
     page.on("pageerror", (e) => errors.push(e.message));
     await page.route("**/api/grid", (route) => route.fulfill({ status: 503, body: "" }));
@@ -28,6 +29,7 @@ try {
           clipped: Array.from(document.querySelectorAll("#panel, .metrics>div, #timeline"))
             .filter((n) => n.scrollWidth > n.clientWidth || n.scrollHeight > n.clientHeight)
             .map((n) => [n.id, n.scrollWidth, n.clientWidth, n.scrollHeight, n.clientHeight]),
+          mapHeight: document.getElementById("map").getBoundingClientRect().height,
           width: document.documentElement.scrollWidth,
           height: document.documentElement.scrollHeight,
           fonts: Array.from(document.fonts)
@@ -36,6 +38,7 @@ try {
             .sort(),
         };
       });
+      if (width === 390) assert.ok(sizes.mapHeight >= 380);
       assert.deepEqual(sizes.clipped, []);
       assert.equal(sizes.width, width);
       assert.equal(sizes.height, height);
@@ -49,17 +52,63 @@ try {
       );
     }
     await page.locator("#markers button").first().waitFor();
-    await button("Demo data").waitFor();
+    await page.getByText("Demo data", { exact: true }).waitFor();
+    assert.ok(await page.locator("#reset").isHidden());
+    assert.equal(await page.locator("#key span:visible").count(), 3);
+
     await fits();
     await check();
-    await button("Use my location or postcode").focus();
+    await button("Find a place").focus();
     await page.keyboard.press("Enter");
     await page.getByRole("dialog").waitFor();
     await page.keyboard.press("Escape");
-    assert.ok(await button("Use my location or postcode").evaluate((e) => e === document.activeElement));
+    assert.ok(await button("Find a place").evaluate((e) => e === document.activeElement));
+    if (width === 390) {
+      let requests = 0;
+      await page.route("https://api.postcodes.io/**", (r) => {
+        requests++;
+        assert.match(r.request().url(), /EH1%201YZ$/);
+        return r.fulfill({ json: { result: { latitude: 55.95, longitude: -3.19 } } });
+      });
+      await button("Find a place").click();
+      await page.locator("#code").fill("Unknown city name");
+      await button("Find").click();
+      await page
+        .locator("#searchMessage")
+        .getByText(/Place not found/)
+        .waitFor();
+      await check();
+      await page.keyboard.press("Escape");
+      for (const [query, name] of [
+        ["Edinburgh", "Edinburgh"],
+        ["Galloway Forest", "Galloway Forest"],
+        ["Tromso", "Tromsø"],
+        ["Reykjavik", "Reykjavík"],
+        ["57.123, -3.66", "Dropped pin"],
+        ["eh11yz", "EH1 1YZ"],
+      ]) {
+        await button("Find a place").click();
+        await page.locator("#code").fill(query);
+        await button("Find").click();
+        await page.getByRole("heading", { name, exact: true }).waitFor();
+        assert.equal(await page.locator("#target").textContent(), name);
+        await button("Overview").click();
+      }
+      assert.equal(requests, 1);
+      await button("Reset map").click();
+      await page.locator("#reset").waitFor({ state: "hidden" });
+    }
     const map = page.locator("#map");
-    const bounds = await map.boundingBox();
-    await map.click({ position: { x: Math.round(bounds.width * 0.61), y: Math.round(bounds.height * 0.91) } });
+    const position = await map.evaluate((node) => {
+      const bounds = node.getBoundingClientRect();
+      for (const x of [0.51, 0.6, 0.45, 0.66]) {
+        const spot = { x: Math.round(bounds.width * x), y: Math.round(bounds.height * 0.62) };
+        const hit = document.elementFromPoint(bounds.left + spot.x, bounds.top + spot.y);
+        if (node.contains(hit) && !hit.closest("button")) return spot;
+      }
+    });
+    assert.ok(position, "no open map area for pin");
+    await map.click({ position });
     await page.getByRole("heading", { name: "Dropped pin" }).waitFor();
     await fits();
     await button("Save pin").click();
@@ -68,11 +117,29 @@ try {
     const png = await readFile(await (await download).path());
     assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [3840, 2160]);
     await button("72h replay").click();
+    await page.getByText("Simulated storm preview — live 72h archive unavailable").waitFor();
+    await fits();
+    assert.ok(await page.locator(".metrics").isHidden());
     await page.getByRole("slider").press("End");
     assert.equal(await page.getByRole("slider").inputValue(), "72");
     await button("Play").click();
     await button("Pause").click();
     await button("Alerts. Alert me only when skies are clear").click();
+    for (const [channel, label] of [
+      ["Pushover", "Pushover user key"],
+      ["Telegram", "Telegram handle"],
+      ["Webhook", "Webhook URL"],
+      ["Email", "Email address"],
+    ]) {
+      await page.locator("#channel").selectOption(channel);
+      assert.ok(await page.getByLabel(label, { exact: true }).evaluate((e) => e.required && !e.validity.valid));
+    }
+    await page.locator("#channel").selectOption("Webhook");
+    await page.locator("#destination").fill("http://example.test/alerts");
+    await button("Open test checkout").click();
+    assert.ok(await page.locator("#destination").evaluate((e) => e.validity.customError));
+    await page.locator("#channel").selectOption("Email");
+    await page.locator("#destination").fill("person@example.test");
     await button("Open test checkout").click();
     await page.getByText(/Test checkout is unavailable/).waitFor();
     await check();
@@ -83,6 +150,7 @@ try {
     const data = {
       ...demo,
       start: now,
+      kp: 2.67,
       mode: "live",
       field: Array(81 * 39).fill(50),
       observed: new Date(now - 4 * 60000).toISOString(),
@@ -113,18 +181,27 @@ try {
     assert.equal(await page.locator("#status").textContent(), "Loading");
     const stage = await page.locator("#map").boundingBox();
     release();
-    await button("Live data").waitFor();
-    await page.getByText("-12.5", { exact: false }).first().waitFor();
-    assert.equal(await page.locator("#bz").textContent(), "-12.5nT");
-    assert.equal(await page.locator("#noaaAge").textContent(), "NOAA 4m ago");
-    assert.equal(await page.locator("#metAge").textContent(), "MET Norway 12m ago");
+    await page.getByText("Updated 12m ago", { exact: true }).waitFor();
+    assert.equal(await page.locator("#kp").textContent(), "2.7/9");
+    assert.equal(await page.locator("#activity").textContent(), "Quiet");
+    assert.ok(await page.locator("#bz").isHidden());
+    assert.ok(await page.locator("#target").isVisible());
+    const size = await page.evaluate(() =>
+      ["outlook", "kp"].map((id) => parseFloat(getComputedStyle(document.getElementById(id)).fontSize)),
+    );
+    assert.ok(size[0] > size[1]);
     await fits();
     await check();
     assert.equal(demos, 0);
-    assert.equal(await page.locator("#speed").textContent(), "428km/s");
-    assert.equal(await page.locator("#density").textContent(), "3.5p/cm³");
-    assert.equal(await page.locator("#windAge").textContent(), "ACE 1m ago");
-    assert.deepEqual(await page.locator("#map").boundingBox(), stage);
+    await button("Map information").click();
+    await page.getByText(/Southward Bz/).waitFor();
+    assert.equal(await page.locator("#bz").textContent(), "-12.5 nT");
+    assert.equal(await page.locator("#speed").textContent(), "428 km/s");
+    assert.equal(await page.locator("#density").textContent(), "3.5 p/cm³");
+    await check();
+    await page.keyboard.press("Escape");
+    const loaded = await page.locator("#map").boundingBox();
+    assert.deepEqual(loaded, stage);
     const frames = {};
     await page.route("**/api/history", (r) => r.fulfill({ json: frames }));
     const replay = button("72h replay");
@@ -145,9 +222,9 @@ try {
     await replay.click();
     await page.getByText("1 archived frame").waitFor();
     assert.ok(await button("Play").isDisabled());
-    assert.equal(await page.locator("#kp").textContent(), "2.00");
+    assert.equal(await page.locator("#kp").textContent(), "2/9");
     assert.equal(await page.locator("#cVal").textContent(), "25%");
-    await button("48h forecast").click();
+    await button("48h outlook").click();
     frame(0, 5);
     frame(75, 3);
     frame(15, 4);
@@ -158,18 +235,20 @@ try {
       assert.ok((await slider.getAttribute("aria-valuetext")).includes(stamp));
       await slider.press("ArrowRight");
     }
-    assert.equal(await page.locator("#kp").textContent(), "5.00");
+    assert.equal(await page.locator("#kp").textContent(), "5/9");
     await fits();
     await check();
     await page.locator("#markers button").first().click();
     assert.match(await page.locator("#cloudLayers").textContent(), /High 100%/);
     await fits();
-    await button("48h forecast").click();
-    assert.equal(await page.locator("#status").textContent(), "Live data");
+    await button("48h outlook").click();
+    assert.equal(await page.locator("#status").textContent(), "Updated 12m ago");
     data.metUpdated = now - 180 * 60000;
     await page.reload();
-    await button("Stale data").waitFor();
-    assert.match(await page.locator("#metAge").textContent(), /Stale/);
+    await page
+      .getByText(/Stale MET Norway, oldest reading 3h ago/)
+      .first()
+      .waitFor();
     await fits();
     assert.deepEqual(errors, []);
     await context.close();
