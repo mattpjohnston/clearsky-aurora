@@ -1,3 +1,4 @@
+import { report, hub } from "./reports.mjs";
 import { cold } from "./cold.mjs";
 import { createServer } from "vite";
 import { chromium } from "playwright";
@@ -136,12 +137,12 @@ try {
     }
     await page.locator("#channel").selectOption("Webhook");
     await page.locator("#destination").fill("http://example.test/alerts");
-    await button("Open test checkout").click();
+    await button("Continue to checkout").click();
     assert.ok(await page.locator("#destination").evaluate((e) => e.validity.customError));
     await page.locator("#channel").selectOption("Email");
     await page.locator("#destination").fill("person@example.test");
-    await button("Open test checkout").click();
-    await page.getByText(/Test checkout is unavailable/).waitFor();
+    await button("Continue to checkout").click();
+    await page.getByText(/Checkout is unavailable/).waitFor();
     await check();
     await page.keyboard.press("Escape");
     const now = Date.UTC(2026, 11, 28, 22);
@@ -250,6 +251,61 @@ try {
       .first()
       .waitFor();
     await fits();
+    data.field.fill(0);
+    data.places = data.places.map((p) => ({ ...p, cloud: Array(49).fill(p.name === "London" ? 15 : 100) }));
+    await page.reload();
+    await page.getByRole("heading", { name: "No aurora expected in the UK" }).waitFor();
+    assert.equal(await page.locator("#peak").textContent(), "0%");
+    assert.equal(await page.locator("#target").textContent(), "London");
+    await page.getByRole("button", { name: "London (clearest)", exact: true }).waitFor();
+    assert.ok(await page.locator("#thumb").isVisible());
+    await page.getByRole("button", { name: /^Clearest dark spell London / }).click();
+    await page.getByRole("heading", { name: "London", exact: true }).waitFor();
+    assert.equal(await page.locator("#target").textContent(), "London");
+    assert.equal(await page.locator("#cVal").textContent(), "15%");
+    assert.equal(await page.locator("#verdict").textContent(), "Clear skies, no aurora expected");
+    await button("Find a place").click();
+    await page.locator("#code").fill("Cairngorms");
+    await button("Find").click();
+    await page.getByRole("heading", { name: "Cairngorms", exact: true }).waitFor();
+    await page.locator("#verdict").getByText("No clear, dark hours", { exact: true }).waitFor();
+    await fits();
+    await check();
+    const privateId = crypto.randomUUID();
+    let lookups = 0;
+    await page.route("**/api/entitlement?*", (r) => {
+      lookups++;
+      return r.fulfill({
+        json:
+          lookups === 1
+            ? { status: "pending" }
+            : lookups === 2
+              ? { status: "active", active: true, plan: "season_pass", token: privateId }
+              : { status: "revoked", active: false },
+      });
+    });
+    await page.goto("http://localhost:" + port + "/checkout/success?session_id=cs_live_example");
+    await page.getByText("Awaiting payment confirmation").waitFor();
+    await page.getByText("Access confirmed").waitFor();
+    assert.equal(
+      await page.locator("#accessUrl").inputValue(),
+      "http://localhost:" + port + "/checkout/success?token=" + privateId,
+    );
+    await check();
+    await page.locator("#magic").click();
+    await page.getByText("Subscription ended").waitFor();
+    assert.ok(await page.locator("#confirmed").isHidden());
+    await page.keyboard.press("Escape");
+    await page.waitForURL("http://localhost:" + port + "/");
+    for (const path of [hub, "/tonight/edinburgh"]) {
+      const response = await report(path);
+      const body = await response.text();
+      await page.route("**" + path, (route) => route.fulfill({ contentType: "text/html; charset=utf-8", body }));
+      await page.goto("http://localhost:" + port + path);
+      await page.locator("table").waitFor();
+      await check();
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+    }
     assert.deepEqual(errors, []);
     await context.close();
     console.log(width, "passed");

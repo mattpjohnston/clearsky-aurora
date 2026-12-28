@@ -28,14 +28,14 @@ import * as fc from "fast-check";
 import { read, tonight, effectiveCloud, outlook, H } from "../src/web/sky.js";
 const origin = "https://example.test";
 const get = (path, env = {}) => worker.fetch(new Request(origin + path), env);
-const post = (body, key) =>
+const post = (body, key, env = {}) =>
   worker.fetch(
     new Request(origin + "/api/checkout", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }),
-    { STRIPE_TEST_SECRET_KEY: key },
+    { STRIPE_TEST_SECRET_KEY: key, ...env },
   );
 await test("the map and checkout returns serve working entry points", async () => {
   for (const path of ["/", "/checkout/cancel", "/checkout/success"]) {
@@ -228,7 +228,8 @@ const alertSettings = {
   channel: "Email",
   destination: "person@example.test",
 };
-await test("invalid plans, coordinates, thresholds and non-test configuration never reach Stripe", async (t) => {
+await test("invalid plans, coordinates, thresholds and invalid configuration never reach Stripe", async (t) => {
+  t.mock.method(Date, "now", () => start);
   const network = t.mock.method(globalThis, "fetch", async () => {
     throw Error();
   });
@@ -250,17 +251,12 @@ await test("invalid plans, coordinates, thresholds and non-test configuration ne
   ]) {
     assert.equal((await post({ ...alertSettings, ...fields }, "sk_test_" + crypto.randomUUID())).status, 400);
   }
-  for (const key of [
-    undefined,
-    "not-test",
-    "sk_test_",
-    "rk_test_" + crypto.randomUUID(),
-    "sk_live_" + crypto.randomUUID(),
-  ])
+  for (const key of [undefined, "not-test", "sk_test_", "rk_test_", "sk_live_" + crypto.randomUUID()])
     assert.equal((await post(alertSettings, key)).status, 503);
   assert.equal(network.mock.callCount(), 0);
 });
 await test("checkout fixes GBP prices and rejects unsafe redirects and Stripe errors", async (t) => {
+  t.mock.method(Date, "now", () => start);
   const key = "sk_test_" + crypto.randomUUID();
   const calls = [];
   const url = "https://checkout.stripe.com/test";
@@ -287,7 +283,7 @@ await test("checkout fixes GBP prices and rejects unsafe redirects and Stripe er
     assert.equal(body.get("line_items[0][price_data][currency]"), "gbp");
     assert.equal(body.get("line_items[0][price_data][recurring][interval]"), mode === "subscription" ? "month" : null);
     assert.equal(body.get("mode"), mode);
-    assert.equal(body.get("success_url"), origin + "/checkout/success");
+    assert.equal(body.get("success_url"), origin + "/checkout/success?session_id={CHECKOUT_SESSION_ID}");
     assert.equal(body.get("cancel_url"), origin + "/checkout/cancel");
   }
   for (let i = 0; i < 3; i++) {
@@ -298,6 +294,7 @@ await test("checkout fixes GBP prices and rejects unsafe redirects and Stripe er
 });
 
 await test("checkout attaches valid destinations for every alert channel", async (t) => {
+  t.mock.method(Date, "now", () => start);
   const calls = [];
   t.mock.method(globalThis, "fetch", async (_, options) => {
     calls.push(options.body);
@@ -317,18 +314,177 @@ await test("checkout attaches valid destinations for every alert channel", async
   }
 });
 
-await test("POST /api/checkout rejects rk_live_ keys with 503", async () => {
-  const res = await worker.fetch(
-    new Request("https://clearsky-aurora.matthewjohnston89.workers.dev/api/checkout", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ ...alertSettings, pins: ["57.08,-3.67"], aurora: 30, cloud: 25 }),
-    }),
-    { STRIPE_TEST_SECRET_KEY: "rk_live_forbidden_key_12345" },
-  );
-  assert.equal(res.status, 503);
+await test("both Stripe key types select the configured mode and live checkout needs fulfilment", async (t) => {
+  t.mock.method(Date, "now", () => start);
+  let expected;
+  const network = t.mock.method(globalThis, "fetch", async (_, options) => {
+    assert.equal(options.headers.Authorization, "Bearer " + expected);
+    return Response.json({ url: "https://checkout.stripe.com/session", livemode: expected.includes("_live_") });
+  });
+  for (const prefix of ["sk_live_", "rk_live_", "sk_test_", "rk_test_"]) {
+    expected = prefix + crypto.randomUUID();
+    const env = { STRIPE_SECRET_KEY: expected, SKY: {}, STRIPE_WEBHOOK_SECRET: crypto.randomUUID() };
+    assert.equal((await post(alertSettings, "invalid", env)).status, 200);
+    if (prefix.includes("_live_")) assert.equal((await post(alertSettings, expected)).status, 503);
+  }
+  assert.equal(network.mock.callCount(), 4);
 });
 
+import { createHmac } from "node:crypto";
+function payments() {
+  const store = new Map();
+  const env = {
+    STRIPE_SECRET_KEY: "rk_live_" + crypto.randomUUID(),
+    STRIPE_WEBHOOK_SECRET: crypto.randomUUID(),
+    SKY: {
+      async get(key) {
+        const entry = store.get(key);
+        return entry && { etag: entry.etag, json: async () => JSON.parse(entry.value) };
+      },
+      async head(key) {
+        return store.get(key);
+      },
+      async put(key, value, { onlyIf } = {}) {
+        const old = store.get(key);
+        if (
+          (onlyIf instanceof Headers && onlyIf.get("if-none-match") === "*" && old) ||
+          (onlyIf?.etagMatches && old?.etag !== onlyIf.etagMatches)
+        )
+          return null;
+        const entry = { etag: crypto.randomUUID(), value };
+        store.set(key, entry);
+        return entry;
+      },
+    },
+  };
+  const send = (type, object, { age = 0, bad = false, missing = false, livemode = true } = {}) => {
+    const body = JSON.stringify({ type, livemode, data: { object } }, null, 2);
+    const timestamp = Math.floor(Date.now() / 1000) - age;
+    const signature = createHmac("sha256", env.STRIPE_WEBHOOK_SECRET)
+      .update(timestamp + "." + body)
+      .digest("hex");
+    const headers = missing
+      ? {}
+      : { "Stripe-Signature": "t=" + timestamp + ",v1=" + "0".repeat(64) + ",v1=" + signature };
+    return worker.fetch(
+      new Request(origin + "/api/stripe/webhook", { method: "POST", body: bad ? body + " " : body, headers }),
+      env,
+    );
+  };
+  const lookup = async (query) => {
+    const response = await get("/api/entitlement?" + query, env);
+    assert.match(response.headers.get("cache-control"), /no-store/);
+    const value = await response.json();
+    assert.ok(!("settings" in value));
+    return value;
+  };
+  return { env, store, send, lookup };
+}
+const completed = "checkout.session.completed";
+const delayed = "checkout.session.async_payment_succeeded";
+const deleted = "customer.subscription.deleted";
+const paid = {
+  id: "cs_live_season",
+  metadata: { plan: "season_pass" },
+  currency: "gbp",
+  amount_total: 900,
+  mode: "payment",
+  payment_status: "paid",
+};
+const monthly = {
+  ...paid,
+  id: "cs_live_monthly",
+  metadata: { plan: "monthly_alerts" },
+  amount_total: 500,
+  mode: "subscription",
+  subscription: "sub_monthly",
+};
+await test("unsigned, altered, stale, future and wrong-mode events grant nothing", async (t) => {
+  t.mock.method(Date, "now", () => start);
+  const { send, store, env } = payments();
+  for (const options of [{ missing: true }, { bad: true }, { age: 301 }, { age: -301 }, { livemode: false }])
+    assert.equal((await send(completed, paid, options)).status, 400);
+  for (const override of [
+    { payment_status: "unpaid" },
+    { amount_total: 1 },
+    { currency: "usd" },
+    { mode: "subscription" },
+    { metadata: { plan: "other" } },
+  ])
+    assert.equal((await send(completed, { ...paid, ...override })).status, 200);
+  assert.equal(store.size, 0);
+  delete env.SKY;
+  assert.equal((await send(completed, paid)).status, 503);
+  delete env.STRIPE_WEBHOOK_SECRET;
+  assert.equal(
+    (
+      await worker.fetch(
+        new Request(origin + "/api/stripe/webhook", { method: "POST", headers: { "stripe-signature": "invalid" } }),
+        env,
+      )
+    ).status,
+    400,
+  );
+});
+await test("paid season access survives concurrent retries and expires after April UTC", async (t) => {
+  let now = start;
+  t.mock.method(Date, "now", () => now);
+  const { send, store, lookup, env } = payments();
+  const byId = "session_id=" + paid.id;
+  assert.equal((await lookup(byId)).status, "pending");
+  const results = await Promise.all([send(completed, paid, { age: 300 }), send(completed, paid)]);
+  assert.deepEqual(
+    results.map((r) => r.status),
+    [200, 200],
+  );
+  const access = await lookup(byId);
+  assert.equal(access.active, true);
+  assert.equal(access.expiresAt, "2027-04-30T23:59:59Z");
+  assert.equal(store.size, 2);
+  assert.ok(store.has("entitlements/session-" + paid.id + ".json"));
+  assert.ok(store.has("entitlements/token-" + access.token + ".json"));
+  const link = "token=" + access.token;
+  assert.deepEqual(await lookup(link), access);
+  env.STRIPE_SECRET_KEY = "sk_test_" + crypto.randomUUID();
+  assert.equal((await lookup(link)).status, "unknown");
+  env.STRIPE_SECRET_KEY = "sk_live_" + crypto.randomUUID();
+  now = Date.parse("2027-05-01T00:00:00Z") - 1;
+  assert.equal((await lookup(link)).active, true);
+  now++;
+  assert.equal((await lookup(link)).status, "expired");
+  assert.equal((await lookup(byId)).active, false);
+});
+await test("delayed monthly payment recovers a partial write and cannot reopen a deleted subscription", async () => {
+  const { send, lookup, env, store } = payments();
+  const byId = "session_id=" + monthly.id;
+  await send(completed, { ...monthly, payment_status: "unpaid" });
+  assert.equal(store.size, 0);
+  const put = env.SKY.put.bind(env.SKY);
+  env.SKY.put = async (key, ...args) => {
+    if (key.startsWith("entitlements/token-")) throw Error("interrupted");
+    return put(key, ...args);
+  };
+  assert.equal((await send(delayed, monthly)).status, 503);
+  assert.equal((await lookup(byId)).status, "pending");
+  env.SKY.put = put;
+  assert.equal((await send(delayed, monthly)).status, 200);
+  const access = await lookup(byId);
+  assert.equal(access.active, true);
+  assert.equal(access.plan, "monthly_alerts");
+  assert.equal(store.size, 3);
+  assert.equal((await send(deleted, { id: monthly.subscription })).status, 200);
+  assert.equal((await send(delayed, monthly)).status, 200);
+  for (const query of [byId, "token=" + access.token]) assert.equal((await lookup(query)).status, "revoked");
+  for (const key of ["session-" + monthly.id, "token-" + access.token]) {
+    const record = JSON.parse(store.get("entitlements/" + key + ".json").value);
+    assert.equal(record.status, "revoked");
+    assert.ok(Date.parse(record.revokedAt));
+  }
+  const early = payments();
+  await early.send(deleted, { id: monthly.subscription });
+  await early.send(completed, monthly);
+  assert.equal((await early.lookup(byId)).status, "revoked");
+});
 await test("social preview tags, 1200x630 PNG card and favicon", async () => {
   const origin = "https://clearsky-aurora.matthewjohnston89.workers.dev";
   const html = await (await get("/")).text();
@@ -536,4 +692,95 @@ await test("solar wind uses valid recent GSM and plasma samples independently", 
     windObserved: null,
     source: null,
   });
+});
+
+import { base, hub, locations, report } from "./reports.mjs";
+await test("discovery publishes every report and only dates real observations", async (t) => {
+  t.mock.method(Date, "now", () => start);
+  const robots = await (await get("/robots.txt")).text();
+  for (const bot of [
+    "Googlebot",
+    "Bingbot",
+    "OAI-SearchBot",
+    "ChatGPT-User",
+    "Claude-SearchBot",
+    "Claude-User",
+    "PerplexityBot",
+    "GPTBot",
+    "ClaudeBot",
+    "Google-Extended",
+    "*",
+  ])
+    assert.ok(robots.includes("User-agent: " + bot + "\nAllow: /\n"));
+  assert.ok(robots.includes("Sitemap: " + base + "/sitemap.xml"));
+  const llms = await get("/llms.txt");
+  assert.equal(llms.status, 200);
+  const index = await llms.text();
+  assert.ok(index.length < 1200);
+  for (const part of [base + hub, "/api/live", "/api/grid", "/api/bz", "NOAA SWPC", "MET Norway"])
+    assert.ok(index.includes(part));
+  const xml = await (await report("/sitemap.xml")).text();
+  assert.equal(xml.match(/<loc>/g).length, 27);
+  for (const path of ["/", hub, ...locations])
+    assert.ok(xml.includes("<loc>" + base + path + "</loc><lastmod>" + new Date(start).toISOString() + "</lastmod>"));
+  assert.doesNotMatch(await (await report("/sitemap.xml", "GET", "demo")).text(), /lastmod/);
+});
+await test("server pages expose real observations, links and structured data without hydration", async (t) => {
+  t.mock.method(Date, "now", () => start);
+  for (const path of ["/", hub, ...locations]) {
+    const head = await report(path, "HEAD");
+    assert.equal(head.status, 200);
+    assert.equal(await head.text(), "");
+    const res = await report(path);
+    assert.equal(res.status, 200);
+    const html = await res.text();
+    assert.ok(html.includes('rel="canonical" href="' + base + path + '"'));
+    for (const tag of [
+      "description",
+      "og:title",
+      "og:type",
+      "og:url",
+      "og:image",
+      "og:description",
+      "twitter:card",
+      "twitter:title",
+      "twitter:description",
+      "twitter:image",
+    ])
+      assert.ok(html.includes('"' + tag + '" content="'));
+    const graph = JSON.parse(html.match(/<script type="application\/ld\+json">(.+?)<\/script>/)[1])["@graph"];
+    assert.deepEqual(
+      graph.map((x) => x["@type"]),
+      ["Organization", "WebSite", "WebPage", path === "/" ? "SoftwareApplication" : "Dataset", "BreadcrumbList"],
+    );
+    assert.equal(graph[2].url, base + path);
+    assert.doesNotMatch(html, /FAQPage/);
+    if (path === "/") continue;
+    assert.doesNotMatch(html, /<script(?! type="application\/ld\+json")/);
+    assert.match(html, /<h1>Can .+?tonight\?<\/h1><p class="answer">Aurora possible/);
+    for (const text of [
+      "<dd>42%</dd>",
+      "<dd>12%</dd>",
+      "<dd>2.7/9</dd>",
+      "Moon illumination",
+      "Astronomical darkness",
+      "Hourly outlook",
+      "2026-12-28 21:58:00 UTC",
+      "NOAA SWPC OVATION",
+      "SOLAR1",
+      "MET Norway Locationforecast 2.0",
+      'href="/"',
+    ])
+      assert.ok(html.includes(text), path + " missing " + text);
+    assert.match(html, /<tbody>.+22:00.+23:00.+00:00/);
+    if (path === hub) for (const link of locations) assert.ok(html.includes('href="' + link + '"'));
+    else {
+      assert.ok(html.includes('href="' + hub + '"'));
+      assert.ok(locations.some((link) => link !== path && html.includes('href="' + link + '"')));
+    }
+  }
+  const outage = await (await report(hub, "GET", "demo")).text();
+  assert.match(outage, /Live readings are unavailable/);
+  assert.doesNotMatch(outage, /<dd>|<tbody>/);
+  assert.equal((await get("/tonight/missing")).status, 404);
 });

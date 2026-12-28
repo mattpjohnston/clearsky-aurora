@@ -10,10 +10,13 @@
     "typecheck": "cf workers types && tsc --noEmit",
     "build": "cf build",
     "test:e2e": "node --test test/e2e.test.mjs",
-    "format:check": "oxfmt --check 'src/**/*.{js,ts,html,css}' test *.ts package.json knip.json",
+    "format:check": "oxfmt --check 'src/**/*.{js,ts,tsx,html,css}' test *.ts package.json knip.json",
     "lint": "oxlint --type-aware --deny-warnings src test *.ts",
     "unused": "knip",
     "test:browser": "node test/browser.mjs"
+  },
+  "dependencies": {
+    "hono": "^5.0.6"
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.14.1",

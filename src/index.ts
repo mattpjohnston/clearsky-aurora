@@ -1,23 +1,28 @@
 import monoLicense from "./web/paper-mono-LICENSE.txt?raw";
 import sansLicense from "./web/instrument-sans-LICENSE.txt?raw";
 import relief from "./web/relief.jpg?inline";
-import { checkout } from "./checkout";
+import { entitlement, webhook } from "./entitlements";
+import { checkout, stripeMode } from "./checkout";
 import { ogPng } from "./og";
 import { faviconIco } from "./favicon";
 import faviconSvg from "./web/favicon.svg?raw";
 import { grid, latest, archive, solarWind } from "./sky";
-import page from "./web/index.html?raw";
+import { publicPage } from "./pages";
+import report from "./web/report.css?raw";
 import coast from "./coast.json?raw";
 import css from "./web/style.css?raw";
 import app from "./web/app.js?raw";
 import map from "./web/map.js?raw";
 import sky from "./web/sky.js?raw";
 import destination from "./web/destination.js?raw";
+import catalogue from "./web/locations.js?raw";
 import mono from "./web/paper-mono.woff2?inline";
 import sans from "./web/instrument-sans.woff2?inline";
 
 export interface Env {
   SKY?: R2Bucket;
+  STRIPE_SECRET_KEY?: string;
+  STRIPE_WEBHOOK_SECRET?: string;
   STRIPE_TEST_SECRET_KEY?: string;
 }
 function fontBytes(url: string) {
@@ -29,9 +34,11 @@ const fonts = new Map([
 ]);
 const assets = new Map([
   ["/app.js", app],
+  ["/report.css", report],
   ["/map.js", map.replace("RELIEF", relief)],
   ["/sky.js", sky],
   ["/destination.js", destination],
+  ["/locations.js", catalogue],
   ["/coast.json", coast],
   ["/style.css", css + "\n/* " + monoLicense + "\n" + sansLicense + " */"],
 ]);
@@ -40,8 +47,15 @@ export default {
     if (env.SKY) await archive(env.SKY);
   },
   async fetch(request: Request, env: Env): Promise<Response> {
-    const path = new URL(request.url).pathname;
-    if (path === "/api/checkout" && request.method === "POST") return checkout(request, env.STRIPE_TEST_SECRET_KEY);
+    const url = new URL(request.url);
+    const path = url.pathname;
+    const stripeKey = env.STRIPE_SECRET_KEY || env.STRIPE_TEST_SECRET_KEY;
+    if (path === "/api/checkout" && request.method === "POST")
+      return checkout(request, stripeKey, Boolean(env.SKY && env.STRIPE_WEBHOOK_SECRET));
+    if (path === "/api/stripe/webhook" && request.method === "POST")
+      return webhook(request, env.SKY, env.STRIPE_WEBHOOK_SECRET, stripeMode(stripeKey));
+    if (path === "/api/entitlement" && request.method === "GET")
+      return entitlement(url.searchParams, env.SKY, stripeMode(stripeKey));
     const head = request.method === "HEAD";
     if (!head && request.method !== "GET") return new Response(null, { status: 405 });
     const font = fonts.get(path);
@@ -56,9 +70,9 @@ export default {
     if (path === "/api/bz")
       return Response.json(await solarWind(), { headers: { "Cache-Control": "public, max-age=60" } });
     if (path === "/health") return Response.json({ ok: true, service: "clearsky-aurora" });
+    const snapshot = async () => (await latest(env.SKY).catch(() => undefined)) ?? grid();
     if (path === "/api/grid" || path === "/api/live" || path === "/api/demo") {
-      const data =
-        path === "/api/demo" ? await grid(true) : ((await latest(env.SKY).catch(() => undefined)) ?? (await grid()));
+      const data = path === "/api/demo" ? await grid(true) : await snapshot();
       return Response.json(data, {
         headers: { "Cache-Control": "public, max-age=" + (data.mode === "live" ? 300 : 60) },
       });
@@ -96,10 +110,6 @@ export default {
           "Cache-Control": "public, max-age=0, must-revalidate",
         },
       });
-    if (["/", "/checkout/success", "/checkout/cancel"].includes(path))
-      return new Response(head ? null : page, {
-        headers: { "Content-Type": "text/html; charset=utf-8", "Referrer-Policy": "no-referrer" },
-      });
-    return new Response("Not found", { status: 404 });
+    return publicPage(path, head, snapshot);
   },
 } satisfies ExportedHandler<Env>;

@@ -10,6 +10,13 @@ const merc = (lat) => (Math.asinh(Math.tan((lat * Math.PI) / 180)) * 180) / Math
 const inverse = (y) => (Math.atan(Math.sinh((y * Math.PI) / 180)) * 180) / Math.PI;
 const clamp = (x, lo = 0, hi = 1) => Math.max(lo, Math.min(hi, x));
 const relief = terrain.decode().catch(() => {});
+const style = getComputedStyle(document.documentElement);
+function channels(name) {
+  const hex = style.getPropertyValue(name).trim().slice(1);
+  return [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16));
+}
+const cloudRGB = channels("--cloud"),
+  auroraRGB = channels("--aurora");
 const rings = fetch("/coast.json").then((r) => r.json());
 const noise = new Float32Array(256 * 256);
 let seed = 7832;
@@ -93,44 +100,52 @@ function atmosphere(data, h, replay, w, height, at) {
         shape[offset] = grain;
         shape[offset + 1] = clamp(rays * (ribbon + grain * 0.4));
       }
-      const deck = clouds ? c * (0.12 + 0.5 * clamp((shape[offset] - 0.3) * 2)) : 0;
+      // Cover sets opacity against either land or sea. Noise changes the opacity by at most 8% of cover.
+      const deck = clouds ? c * (0.72 + 0.16 * (shape[offset] - 0.5)) : 0;
       const aurora = show ? v * shape[offset + 1] : 0;
-      const grain = 2 + noise[(i & 255) + ((j & 255) << 8)] * 5;
-      const red = grain + aurora * 46 + deck * 47;
-      const green = grain + aurora * 232 + deck * 103;
-      const blue = grain + aurora * 154 + deck * 166;
-      const alpha = Math.max(green, blue, 1);
+      const grain = 0.015 + noise[(i & 255) + ((j & 255) << 8)] * 0.035;
+      const haze = deck + grain * (1 - deck);
+      const alpha = aurora + haze * (1 - aurora);
       // Store straight alpha for ImageData. WebGPU premultiplies in the shader.
-      buf[k] = (255 * red) / alpha;
-      buf[k + 1] = (255 * green) / alpha;
-      buf[k + 2] = (255 * blue) / alpha;
-      buf[k + 3] = alpha;
+      for (let ch = 0; ch < 3; ch++) {
+        const cloudLight = cloudRGB[ch] * deck + 96 * grain * (1 - deck);
+        buf[k + ch] = (auroraRGB[ch] * aurora + cloudLight * (1 - aurora)) / alpha;
+      }
+      buf[k + 3] = 255 * alpha;
     }
   }
   return pixels;
 }
-async function renderer(onFallback) {
-  const canvas2d = () => {
-    let ctx = null;
-    try {
-      ctx = air.getContext("2d");
-    } catch {
-      ctx = null;
+function canvas2d(pixels) {
+  let context;
+  try {
+    context = air.getContext("2d");
+  } catch {
+    context = null;
+  }
+  const target = context ? air : air.cloneNode(false);
+  const ctx = context ?? target.getContext("2d");
+  function paint(image) {
+    if (target.width !== image.width || target.height !== image.height) {
+      target.width = image.width;
+      target.height = image.height;
     }
-    if (!ctx) {
-      const replacement = air.cloneNode(false);
-      replacement.width = air.width;
-      replacement.height = air.height;
-      air.replaceWith(replacement);
-      air = replacement;
-      ctx = air.getContext("2d");
-    }
-    return (pixels) => ctx.putImageData(pixels, 0, 0);
-  };
+    ctx.putImageData(image, 0, 0);
+  }
+  // Publish a painted replacement in the same turn as device loss.
+  if (pixels) paint(pixels);
+  if (target !== air) {
+    air.replaceWith(target);
+    air = target;
+  }
+  return paint;
+}
+async function renderer() {
+  let device;
   try {
     const adapter = await navigator.gpu?.requestAdapter();
-    if (!adapter) throw Error();
-    const device = await adapter.requestDevice();
+    if (!adapter) return canvas2d();
+    device = await adapter.requestDevice();
     const format = navigator.gpu.getPreferredCanvasFormat();
     const module = device.createShaderModule({
       code: `
@@ -146,23 +161,25 @@ async function renderer(onFallback) {
  return vec4f(clamp(c.rgb*(1.+shimmer),vec3f(0.),vec3f(1.))*c.a,c.a);
  }`,
     });
-    const pipeline = await device.createRenderPipelineAsync({
-      layout: "auto",
-      vertex: { module, entryPoint: "vertex" },
-      fragment: { module, entryPoint: "fragment", targets: [{ format }] },
-    });
+    const pipeline = await Promise.race([
+      device.createRenderPipelineAsync({
+        layout: "auto",
+        vertex: { module, entryPoint: "vertex" },
+        fragment: { module, entryPoint: "fragment", targets: [{ format }] },
+      }),
+      device.lost.then(() => null),
+    ]);
+    if (!pipeline) return canvas2d();
+    const clock = device.createBuffer({ size: 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     const gpu = air.getContext("webgpu");
     if (!gpu) throw Error();
-    const clock = device.createBuffer({ size: 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     let texture, group, frame, latest, fallback;
     const motion = matchMedia("(prefers-reduced-motion: reduce)");
     const time = new Float32Array(1);
     function recover() {
       if (fallback) return;
       cancelAnimationFrame(frame);
-      fallback = canvas2d();
-      if (latest) fallback(latest);
-      onFallback?.();
+      fallback = canvas2d(latest);
       device.destroy();
     }
     void device.lost.then(recover);
@@ -190,12 +207,19 @@ async function renderer(onFallback) {
       latest = pixels;
       if (fallback) return fallback(pixels);
       cancelAnimationFrame(frame);
-      device.pushErrorScope("validation");
+      try {
+        device.pushErrorScope("validation");
+      } catch {
+        recover();
+        return;
+      }
       try {
         const { width, height } = pixels;
         const resized = texture?.width !== width || texture.height !== height;
         if (resized) {
           texture?.destroy();
+          air.width = width;
+          air.height = height;
           gpu.configure({ device, format, alphaMode: "premultiplied" });
           texture = device.createTexture({
             size: [width, height],
@@ -222,12 +246,12 @@ async function renderer(onFallback) {
       }
     };
   } catch {
+    device?.destroy();
     return canvas2d();
   }
 }
 export async function setup(select) {
-  let repaintLand = () => {};
-  const [coast, paint] = await Promise.all([rings, renderer(() => repaintLand()), relief]);
+  const [coast, paint] = await Promise.all([rings, renderer(), relief]);
   let w,
     height,
     scale,
@@ -240,6 +264,7 @@ export async function setup(select) {
     h,
     replay,
     pin,
+    bestPin,
     frame;
   const x = (lon) => cx + lon * scale,
     y = (lat) => cy - merc(lat) * scale;
@@ -254,9 +279,9 @@ export async function setup(select) {
       land.width = width;
       land.height = rows;
     }
-    scale = Math.max(5, height / 45) * zoom;
-    cx = w * (w < 840 ? 0.6 : 0.58) + dx;
-    cy = height * 0.51 + merc(58.8) * scale + dy;
+    scale = (w < 840 ? Math.max(5, height / 45) : Math.max(w / 78, height / 42)) * zoom;
+    cx = w * (w < 840 ? 0.6 : 0.62) + dx;
+    cy = height * 0.51 + merc(w < 840 ? 58.8 : 58) * scale + dy;
     const ctx = land.getContext("2d", { willReadFrequently: true });
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = "#050d19";
@@ -303,8 +328,7 @@ export async function setup(select) {
     ctx.strokeStyle = "#80a6c4";
     ctx.stroke();
   }
-  function label(name, lat, lon, spot, active) {
-    const west = ["Donegal", "Snowdonia", "Orkney", "Abisko", "Brecon Beacons", "Lewis"].includes(name);
+  function label(name, lat, lon, spot, active, west) {
     const item = document.createElement(spot ? "button" : "span");
     if (spot) {
       const caption = document.createElement("b");
@@ -328,26 +352,38 @@ export async function setup(select) {
       .map((id) => el(id).getBoundingClientRect())
       .filter((r) => r.width > 0);
     function fits(item) {
-      const r = item.getBoundingClientRect();
+      const { left, right } = item.getBoundingClientRect();
+      const { top, bottom } = (item.firstElementChild ?? item).getBoundingClientRect();
       if (
-        r.left < bounds.left ||
-        r.right > bounds.right ||
-        r.top < bounds.top ||
-        r.bottom > bounds.bottom ||
-        occupied.some((b) => b.left < r.right + 4 && b.right > r.left - 4 && b.top < r.bottom && b.bottom > r.top)
+        left < bounds.left ||
+        right > bounds.right ||
+        top < bounds.top ||
+        bottom > bounds.bottom ||
+        occupied.some((b) => b.left < right + 4 && b.right > left - 4 && b.top < bottom + 4 && b.bottom > top - 4)
       ) {
         item.remove();
         return false;
       }
-      occupied.push(r);
+      occupied.push({ left, right, top, bottom });
       return true;
     }
+    function atSpot(spot, name, active) {
+      const west =
+        x(spot.lon) > w * 0.7 ||
+        ["Donegal", "Snowdonia", "Orkney", "Abisko", "Brecon Beacons", "Lewis"].includes(spot.name);
+      return (
+        fits(label(name, spot.lat, spot.lon, spot, active, west)) ||
+        fits(label(name, spot.lat, spot.lon, spot, active, !west))
+      );
+    }
+    const samePlace = (a, b) => a && b && a.lat === b.lat && a.lon === b.lon;
     markers.replaceChildren();
-    fits(label(pin.name, pin.lat, pin.lon, pin, true));
+    atSpot(pin, samePlace(pin, bestPin) ? pin.name + " (clearest)" : pin.name, true);
+    if (bestPin && !samePlace(bestPin, pin)) atSpot(bestPin, bestPin.name + " (clearest)", true);
     if (el("labels").checked)
       for (const i of [0, 1, 2, 8, 9, 10, 11, 4, 6, 7, 5, 3]) {
         const spot = data.places[i];
-        if (spot.lat !== pin.lat || spot.lon !== pin.lon) fits(label(spot.name, spot.lat, spot.lon, spot, false));
+        if (spot && !samePlace(spot, pin) && !samePlace(spot, bestPin)) atSpot(spot, spot.name, false);
       }
     for (const region of [
       ["Iceland", 65, -18],
@@ -366,12 +402,7 @@ export async function setup(select) {
   }
   function redraw() {
     if (!w || !height) return;
-    const pixels = atmosphere(data, h, replay, w, height, at);
-    if (air.width !== pixels.width || air.height !== pixels.height) {
-      air.width = pixels.width;
-      air.height = pixels.height;
-    }
-    paint(pixels);
+    paint(atmosphere(data, h, replay, w, height, at));
   }
   function refresh() {
     if (!data) return;
@@ -426,12 +457,12 @@ export async function setup(select) {
   new ResizeObserver(() => {
     if (data) refresh();
   }).observe(map);
-  repaintLand = refresh;
   land.addEventListener("contextrestored", refresh);
   base();
   return (state, focus = false) => {
-    const moved = pin !== state.pin || focus;
-    ({ data, h, replay, pin } = state);
+    const moved =
+      pin !== state.pin || bestPin?.lat !== state.bestPin?.lat || bestPin?.lon !== state.bestPin?.lon || focus;
+    ({ data, h, replay, pin, bestPin } = state);
     const resized = w !== map.clientWidth || height !== map.clientHeight;
     if (resized) base();
     if (focus) {

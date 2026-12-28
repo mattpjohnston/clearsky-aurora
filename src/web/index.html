@@ -1,233 +1,203 @@
-<!doctype html>
-<html lang="en-GB">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
-    <title>ClearSky Aurora</title>
-    <meta
-      name="description"
-      content="Find tonight's clear-sky aurora window. Live NOAA aurora probability and MET Norway cloud cover, mapped for the UK and northern Europe."
-    />
-    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-    <link rel="icon" href="/favicon.ico" sizes="any" />
-    <meta property="og:title" content="ClearSky Aurora" />
-    <meta
-      property="og:description"
-      content="Find tonight's clear-sky aurora window. Live NOAA aurora probability and MET Norway cloud cover, mapped for the UK and northern Europe."
-    />
-    <meta property="og:type" content="website" />
-    <meta property="og:url" content="https://clearsky-aurora.matthewjohnston89.workers.dev/" />
-    <meta property="og:image" content="https://clearsky-aurora.matthewjohnston89.workers.dev/og.png" />
-    <meta property="og:image:width" content="1200" />
-    <meta property="og:image:height" content="630" />
-    <meta property="og:image:type" content="image/png" />
-    <meta property="og:image:alt" content="ClearSky Aurora map of the UK and northern Europe" />
-    <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="ClearSky Aurora" />
-    <meta
-      name="twitter:description"
-      content="Find tonight's clear-sky aurora window. Live NOAA aurora probability and MET Norway cloud cover, mapped for the UK and northern Europe."
-    />
-    <meta name="twitter:image" content="https://clearsky-aurora.matthewjohnston89.workers.dev/og.png" />
-    <meta name="twitter:image:alt" content="ClearSky Aurora map of the UK and northern Europe" />
-    <meta name="theme-color" content="#101215" />
-    <link rel="canonical" href="https://clearsky-aurora.matthewjohnston89.workers.dev/" />
-    <link rel="preload" as="font" type="font/woff2" href="/fonts/instrument-sans.woff2" crossorigin />
-    <link rel="preload" as="font" type="font/woff2" href="/fonts/paper-mono.woff2" crossorigin />
-    <link rel="stylesheet" href="/style.css" />
-    <script type="module" src="/app.js"></script>
-  </head>
-  <body>
-    <header inert>
-      <h1>
-        <svg viewBox="0 0 48 40" aria-hidden="true">
-          <path
-            d="M3 32 14 10 11 29 25 4 19 32 36 9 30 31 44 17"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="4"
-            stroke-linejoin="round"
-            stroke-linecap="round"
-          /></svg
-        >ClearSky Aurora
-      </h1>
+<header inert>
+  <h1>
+    <svg viewBox="0 0 48 40" aria-hidden="true">
+      <path
+        d="M3 32 14 10 11 29 25 4 19 32 36 9 30 31 44 17"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="4"
+        stroke-linejoin="round"
+        stroke-linecap="round"
+      /></svg
+    >ClearSky Aurora
+  </h1>
 
-      <button id="locate" data-icon="target">
-        <span>Find a place</span>
+  <button id="locate" data-icon="target">
+    <span>Find a place</span>
+  </button>
+  <button id="alerts" class="primary" data-icon="bell" aria-label="Alerts. Alert me only when skies are clear">
+    Alerts
+  </button>
+</header>
+<main inert>
+  <div id="stage">
+    <div id="map" role="region" aria-label="Aurora visibility map">
+      <canvas id="land"></canvas><canvas id="air"></canvas>
+      <div id="markers"></div>
+    </div>
+    <div id="tools">
+      <button data-icon="layers" aria-label="Map layers" id="layers"></button>
+      <button id="plus" aria-label="Zoom in" data-icon="plus"></button>
+      <button id="minus" aria-label="Zoom out" data-icon="minus"></button>
+      <button id="reset" aria-label="Reset map" hidden data-icon="reset"></button>
+    </div>
+    <div id="key"><span>Low aurora</span><span>High aurora</span><span>Cloud</span></div>
+  </div>
+  <section id="panel">
+    <div id="overview">
+      <h2 id="outlook">Checking the sky</h2>
+      <button id="best">
+        <span>Clearest dark spell</span>
+        <span><strong id="bestName"></strong><span id="windowTime"></span></span>
       </button>
-      <button id="alerts" class="primary" data-icon="bell" aria-label="Alerts. Alert me only when skies are clear">
-        Alerts
-      </button>
-    </header>
-    <main inert>
-      <div id="stage">
-        <div id="map" role="region" aria-label="Aurora visibility map">
-          <canvas id="land"></canvas><canvas id="air"></canvas>
-          <div id="markers"></div>
-        </div>
-        <div id="tools">
-          <button data-icon="layers" aria-label="Map layers" id="layers"></button>
-          <button id="plus" aria-label="Zoom in" data-icon="plus"></button>
-          <button id="minus" aria-label="Zoom out" data-icon="minus"></button>
-          <button id="reset" aria-label="Reset map" hidden data-icon="reset"></button>
-        </div>
-        <div id="key"><span>Low aurora</span><span>High aurora</span><span>Cloud</span></div>
+      <p id="summary"></p>
+      <div class="metrics">
+        <div>Kp <b id="kp">—</b><span id="activity"></span></div>
+        <div>UK peak aurora <b id="peak">—</b></div>
       </div>
-      <section id="panel">
-        <div id="overview">
-          <h2 id="outlook">Checking the sky</h2>
-          <button id="best"><span id="bestName"></span><span id="windowTime"></span><span id="chance"></span></button>
-          <p id="summary"></p>
-          <div class="metrics">
-            <div>Kp <b id="kp">—</b><span id="activity"></span></div>
-            <div>UK peak aurora <b id="peak">—</b></div>
-          </div>
-        </div>
-        <div id="details" hidden>
-          <button id="back" data-icon="back" aria-label="Overview"><span>Overview</span></button>
-          <h2 id="place"></h2>
-          <span id="coords"></span>
-          <strong id="verdict"></strong>
-          <p id="reason"></p>
-          <div id="cloudLayers" hidden></div>
-          <div id="night"></div>
-          <div class="actions">
-            <button id="save" data-icon="pin">Save pin</button>
-            <button id="export" data-icon="download">Export 4K card</button>
-          </div>
-        </div>
-        <div id="updates">
-          <p id="archive" role="status" hidden></p>
-          <p id="status" role="status">Loading</p>
-        </div>
-      </section>
-      <section id="timeline" aria-label="Viewing conditions">
-        <div id="controls">
-          <button id="play" aria-label="Play" data-icon="play"></button>
-          <div class="tabs">
-            <button id="forecast" aria-pressed="true">48h outlook</button>
-            <button id="replay" aria-pressed="false">72h replay</button>
-          </div>
-          <button id="target" data-icon="pin" aria-label="Selected place"></button>
-          <output id="stamp" for="hour"><span>Now</span><span>— UTC</span></output>
-          <div id="legend">
-            <span>Aurora <b id="aVal">—</b></span>
-            <span>Cloud <b id="cVal">—</b></span>
-            <span>Moon <b id="mVal">—</b></span>
-          </div>
-        </div>
-        <div id="chartKey">
-          <p id="chartNote">Latest aurora reading held</p>
-          <span>Dark</span>
-          <span>Clear and dark</span>
-        </div>
-        <div id="plot">
-          <canvas id="graph" aria-hidden="true"></canvas>
-          <input id="hour" aria-label="Hour" aria-describedby="chartNote" type="range" min="0" max="48" value="0" />
-        </div>
-      </section>
-      <footer>
-        <div id="source">
-          <span>Data from MET Norway (NLOD 2.0 / CC BY 4.0)</span> <span>NOAA SWPC (Public Domain)</span>
-        </div>
-        <button id="about" data-icon="info" aria-label="Map information"><span>Map information</span></button>
-      </footer>
-    </main>
-    <dialog id="modal" aria-labelledby="title">
-      <button id="close" aria-label="Close" data-icon="close"></button>
-      <h2 id="title"></h2>
-      <div id="search" hidden>
-        <button id="gps" data-icon="target">Use my location</button>
-        <form id="postcode">
-          <label
-            >Place, postcode or coordinates<input
-              required
-              id="code"
-              placeholder="Edinburgh or EH1 1YZ"
-              aria-describedby="searchMessage"
-          /></label>
-          <button class="primary">Find</button>
-          <p id="searchMessage" role="status"></p>
-        </form>
-        <p>Postcode searches go to Postcodes.io.</p>
-        <div id="spots"></div>
+    </div>
+    <div id="details" hidden>
+      <button id="back" data-icon="back" aria-label="Overview"><span>Overview</span></button>
+      <h2 id="place"></h2>
+      <span id="coords"></span>
+      <strong id="verdict"></strong>
+      <p id="reason"></p>
+      <div id="cloudLayers" hidden></div>
+      <div id="night"></div>
+      <div class="actions">
+        <button id="save" data-icon="pin">Save pin</button>
+        <button id="export" data-icon="download">Export 4K card</button>
       </div>
-      <form id="payment" hidden>
-        <p>Alert me only when skies are clear and the sun is at least 18° below the horizon.</p>
-        <fieldset>
-          <legend>Up to five saved pins</legend>
-          <div id="pins"></div>
-        </fieldset>
-        <label
-          >Minimum aurora probability (%)<input type="number" id="min" value="30" min="1" max="100" required
-        /></label>
-        <label>Maximum cloud cover (%)<input type="number" id="max" min="0" max="25" value="25" required /></label>
-        <label
-          >Alert channel<select id="channel">
-            <option>Email</option>
-            <option>Pushover</option>
-            <option>Telegram</option>
-            <option>Webhook</option>
-          </select></label
-        >
-        <label
-          ><span id="destinationLabel">Email address</span
-          ><input id="destination" type="email" required maxlength="500" placeholder="person@example.test"
-        /></label>
-        <label
-          >Plan<select id="plan">
-            <option value="season_pass">Winter 2026/27 Season Pass for £9</option>
-            <option value="monthly_alerts">Monthly alerts for £5/month</option>
-          </select></label
-        >
-        <p>
-          Use sample details. Stripe receives the destination, coordinates and alert settings in test mode. No charges
-          or notifications.
-        </p>
-        <button class="primary" id="pay">Open test checkout</button>
-      </form>
-      <div id="options" hidden>
-        <label><input type="checkbox" id="aurora" checked />Aurora visibility</label
-        ><label><input type="checkbox" id="clouds" checked />Cloud cover</label
-        ><label><input type="checkbox" id="labels" checked />Dark sky spots</label>
+    </div>
+    <div id="updates">
+      <p id="archive" role="status" hidden></p>
+      <p id="status" role="status">Loading</p>
+    </div>
+  </section>
+  <section id="timeline" aria-label="Viewing conditions">
+    <div id="controls">
+      <button id="play" aria-label="Play" data-icon="play"></button>
+      <div class="tabs">
+        <button id="forecast" aria-pressed="true">48h outlook</button>
+        <button id="replay" aria-pressed="false">72h replay</button>
       </div>
-      <div id="info" hidden>
-        <p id="freshness"></p>
-        <p id="pinInfo"></p>
-        <dl id="wind">
-          <div>
-            <dt>IMF Bz</dt>
-            <dd id="bz">—</dd>
-          </div>
-          <div>
-            <dt>Solar wind</dt>
-            <dd id="speed">—</dd>
-          </div>
-          <div>
-            <dt>Density</dt>
-            <dd id="density">—</dd>
-          </div>
-        </dl>
-        <p id="direction"></p>
-        <p>Kp measures global magnetic activity from 0 to 9. A higher value can bring the aurora farther south.</p>
-        <p>Shades of mint show aurora activity after accounting for cloud and darkness. Clouds appear in slate blue.</p>
-        <p>
-          We multiply aurora probability by clear sky fraction and darkness. Moon illumination is shown separately. We
-          estimate cloud cover between forecast sites. UK peak covers sampled UK locations.
-        </p>
-        <p>
-          For later hours we hold the latest aurora grid constant. Replay steps through recorded frames. Breaks in the
-          lines indicate gaps. Demo replay simulates a storm only in demo mode. We estimate opacity by treating low
-          cloud as 95% opaque, mid cloud as 65% and high cloud as 25%. Where layers are missing we use total cover.
-        </p>
-        <p>
-          The update time reflects the oldest reading. Times are UTC. Drag to pan or select a point for its viewing
-          conditions. Saved pins stay in this browser.
-        </p>
-        <p>Coastlines and terrain by Natural Earth.</p>
-        <a href="mailto:support@clearsky-aurora.uk">support@clearsky-aurora.uk</a>
+      <button id="target" data-icon="pin" aria-label="Selected place"></button>
+      <output id="stamp" for="hour"><span>Now</span><span>— UTC</span></output>
+      <div id="legend">
+        <span>Aurora <b id="aVal">—</b></span>
+        <span>Cloud <b id="cVal">—</b></span>
+        <span>Moon <b id="mVal">—</b></span>
       </div>
-      <p id="message" role="status"></p>
-    </dialog>
-  </body>
-</html>
+    </div>
+    <div id="chartKey">
+      <p id="chartNote">Aurora shown at its latest reading, not forecast</p>
+      <span>Dark</span>
+      <span>Clear and dark</span>
+    </div>
+    <div id="plot">
+      <canvas id="graph" aria-hidden="true"></canvas>
+      <span id="thumb" aria-hidden="true" hidden></span>
+      <input id="hour" aria-label="Hour" aria-describedby="chartNote" type="range" min="0" max="48" value="0" />
+    </div>
+  </section>
+  <footer>
+    <div id="source">
+      <span>Data from MET Norway (NLOD 2.0 / CC BY 4.0)</span> <span>NOAA SWPC (Public Domain)</span>
+    </div>
+    <button id="about" data-icon="info" aria-label="Map information"><span>Map information</span></button>
+  </footer>
+</main>
+<dialog id="modal" aria-labelledby="title">
+  <button id="close" aria-label="Close" data-icon="close"></button>
+  <h2 id="title"></h2>
+  <div id="search" hidden>
+    <button id="gps" data-icon="target">Use my location</button>
+    <form id="postcode">
+      <label
+        >Place, postcode or coordinates<input
+          required
+          id="code"
+          placeholder="Edinburgh or EH1 1YZ"
+          aria-describedby="searchMessage"
+      /></label>
+      <button class="primary">Find</button>
+      <p id="searchMessage" role="status"></p>
+    </form>
+    <p>Postcode searches go to Postcodes.io.</p>
+    <div id="spots"></div>
+  </div>
+  <form id="payment" hidden>
+    <p>Alert me only when skies are clear and the sun is at least 18° below the horizon.</p>
+    <fieldset>
+      <legend>Up to five saved pins</legend>
+      <div id="pins"></div>
+    </fieldset>
+    <label>Minimum aurora probability (%)<input type="number" id="min" value="30" min="1" max="100" required /></label>
+    <label>Maximum cloud cover (%)<input type="number" id="max" min="0" max="25" value="25" required /></label>
+    <label
+      >Alert channel<select id="channel">
+        <option>Email</option>
+        <option>Pushover</option>
+        <option>Telegram</option>
+        <option>Webhook</option>
+      </select></label
+    >
+    <label
+      ><span id="destinationLabel">Email address</span
+      ><input id="destination" type="email" required maxlength="500" placeholder="person@example.test"
+    /></label>
+    <label
+      >Plan<select id="plan">
+        <option value="season_pass">Winter pass through 30 April 2027 for £9</option>
+        <option value="monthly_alerts">Monthly alerts for £5/month</option>
+      </select></label
+    >
+    <p>
+      Stripe receives your destination, coordinates and alert settings. Checkout grants access to your plan.
+      Notification delivery is not yet available.
+    </p>
+    <button class="primary" id="pay">Continue to checkout</button>
+  </form>
+  <div id="access" hidden>
+    <div id="confirmed" hidden>
+      <p id="planStatus"></p>
+      <p>Save this private link to reopen your plan. Anyone with the link can use it.</p>
+      <a id="magic">Your access link</a>
+      <label>Private link<input id="accessUrl" readonly /></label>
+    </div>
+    <button id="retry" hidden>Check again</button>
+  </div>
+  <div id="options" hidden>
+    <label><input type="checkbox" id="aurora" checked />Aurora visibility</label
+    ><label><input type="checkbox" id="clouds" checked />Cloud cover</label
+    ><label><input type="checkbox" id="labels" checked />Dark sky spots</label>
+  </div>
+  <div id="info" hidden>
+    <p id="freshness"></p>
+    <p id="pinInfo"></p>
+    <dl id="wind">
+      <div>
+        <dt>IMF Bz</dt>
+        <dd id="bz">—</dd>
+      </div>
+      <div>
+        <dt>Solar wind</dt>
+        <dd id="speed">—</dd>
+      </div>
+      <div>
+        <dt>Density</dt>
+        <dd id="density">—</dd>
+      </div>
+    </dl>
+    <p id="direction"></p>
+    <p>Kp measures global magnetic activity from 0 to 9. A higher value can bring the aurora farther south.</p>
+    <p>Shades of mint show aurora activity after accounting for cloud and darkness. Clouds appear in slate blue.</p>
+    <p>
+      We multiply aurora probability by clear sky fraction and darkness. Moon illumination is shown separately. We
+      estimate cloud cover between forecast sites. UK peak covers sampled UK locations.
+    </p>
+    <p>
+      For later hours we hold the latest aurora grid constant. Replay steps through recorded frames. Breaks in the lines
+      indicate gaps. Demo replay simulates a storm only in demo mode. We estimate opacity by treating low cloud as 95%
+      opaque, mid cloud as 65% and high cloud as 25%. Where layers are missing we use total cover.
+    </p>
+    <p>
+      The update time reflects the oldest reading. Times are UTC. Drag to pan or select a point for its viewing
+      conditions. Saved pins stay in this browser.
+    </p>
+    <p>Coastlines and terrain by Natural Earth.</p>
+    <a href="/aurora-tonight-uk">Aurora outlook for the UK and nearby locations</a>
+    <a href="mailto:support@clearsky-aurora.uk">support@clearsky-aurora.uk</a>
+  </div>
+  <p id="message" role="status"></p>
+</dialog>

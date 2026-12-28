@@ -1,3 +1,5 @@
+import { locations } from "./locations.js";
+
 export const H = 3600000;
 const rad = Math.PI / 180;
 function sun(lat, lon, date) {
@@ -65,18 +67,21 @@ export function read(data, lat, lon, h, replay) {
   low /= total;
   mid /= total;
   high /= total;
-  const cloud = effectiveCloud(sum / total, low, mid, high);
-  return { aurora, cloud, low, mid, high, moon, dark, time, visible: aurora * (1 - cloud / 100) * dark };
+  const totalCloud = sum / total;
+  const cloud = effectiveCloud(totalCloud, low, mid, high);
+  return { aurora, cloud, totalCloud, low, mid, high, moon, dark, time, visible: aurora * (1 - cloud / 100) * dark };
 }
-export function tonight(data, pin, start, hours = 24) {
-  let best, clear;
+export function tonight(data, pin, start, hours = 24, from = start) {
+  let best, clear, clearest;
   for (let h = 0; h <= hours; h++) {
     const row = read(data, pin.lat, pin.lon, h, false);
-    if (row.time < Math.max(start, data.start) || row.time >= start + hours * H || row.dark < 1) continue;
+    if (row.time < Math.max(from, start, data.start) || row.time >= start + hours * H || row.dark < 1) continue;
     if (!best || row.visible > best.visible) best = row;
-    if (row.cloud <= 25 && (!clear || row.visible > clear.visible)) clear = row;
+    if (row.cloud > 25) continue;
+    if (!clear || row.visible > clear.visible) clear = row;
+    if (!clearest || row.cloud < clearest.cloud) clearest = row;
   }
-  return { best, clear };
+  return { best, clear, clearest };
 }
 
 // Treat probabilities that display as 0% consistently with the reading.
@@ -86,11 +91,25 @@ export function verdict(row) {
   if (Math.round(row.aurora) === 0) return "Clear skies, no aurora expected";
   return "Aurora possible";
 }
-export function outlook(data, places) {
-  let darkest, clear, pin;
+export const ukPlaces = locations.filter((place) => place.region === "UK");
+
+export function ukPeak(data) {
+  return Math.round(Math.max(...ukPlaces.map((place) => read(data, place.lat, place.lon, 0, false).aurora)));
+}
+
+export function outlook(data, places, hours = 48, from = data.start) {
+  let darkest, clear, pin, clearest, clearestPin;
   for (const place of places) {
-    const candidate = tonight(data, place, data.start, 48);
+    const candidate = tonight(data, place, data.start, hours, from);
     darkest ??= candidate.best;
+    const spell = candidate.clearest;
+    if (
+      spell &&
+      (!clearest || spell.cloud < clearest.cloud || (spell.cloud === clearest.cloud && spell.time < clearest.time))
+    ) {
+      clearest = spell;
+      clearestPin = place;
+    }
     const row = candidate.clear;
     if (row && (!clear || row.visible > clear.visible || (row.visible === clear.visible && row.time < clear.time))) {
       clear = row;
@@ -99,13 +118,18 @@ export function outlook(data, places) {
   }
   if (!clear) return { label: darkest ? "Cloud all night" : "No full darkness" };
   const possible = Math.round(clear.aurora) > 0;
-  let until = clear.time;
-  if (possible) {
-    for (let h = (clear.time - data.start) / H + 1; h < 48; h++) {
-      const row = read(data, pin.lat, pin.lon, h, false);
-      if (row.dark < 1 || row.cloud > 25 || Math.round(row.aurora) === 0) break;
-      until = row.time;
-    }
-  }
-  return { label: verdict(clear), pin, clear, possible, until };
+  return { label: verdict(clear), pin, clear, possible, clearest, clearestPin };
+}
+export function ukOutlook(data, hours = 48, from = data.start) {
+  const result = outlook(data, ukPlaces, hours, from);
+  const peak = ukPeak(data);
+  const label =
+    peak === 0
+      ? "No aurora expected in the UK"
+      : result.possible
+        ? "Aurora possible in the UK"
+        : result.clearest
+          ? "No aurora expected under clear UK skies"
+          : result.label;
+  return { ...result, label, peak };
 }
