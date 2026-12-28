@@ -7,7 +7,6 @@ pstack first (poteto-mode, its skills and principles), the craft skills add doma
 Read and apply the unslop skill before sharing text a person will read. Include chat, help and errors, documentation, issues, pull requests, commit messages, site copy and release notes. Preserve literal commands and machine-readable output.
 
 - Never run a fast model. Every subagent or Task runs on the parent model (omit `model`, or `inherit-parent`), as `.cursor/rules/pstack-models.mdc` sets. Never pass a slug ending in `-fast`, whatever a skill or playbook default says. Only Matt changes this.
-- swarm, arena, interrogate, reflect and the orchestrate and autopilot playbooks are allowed (Matt, 18 Nov 2026 00:03 GMT, dr eggbot chat, word for word: "yes, lift the heavy skills ban, keep the subagent cap"). poteto-mode picks them itself when the task needs them; don't strip them from its plan. No count cap of our own (Matt, 19 Nov 2026 18:49 GMT, factory chat, picked: "use pstack's own default cap"): pstack sets no fixed number, so swarm, arena and the rest size their own fan-out. Still default to one agent and fan out only for truly independent parts (standard.md, "One agent by default"), and spawn nothing new once the 5-hour usage window is 80% used. Only Matt changes this line.
 
 ## Quality and craft
 
