@@ -116,35 +116,45 @@ function atmosphere(data, h, replay, w, height, at) {
   }
   return pixels;
 }
-function canvas2d(pixels) {
+function canvas2d(pixels, watch) {
   let context;
   try {
-    context = air.getContext("2d");
+    context = air.getContext("2d", { willReadFrequently: true });
   } catch {
     context = null;
   }
   const target = context ? air : air.cloneNode(false);
-  const ctx = context ?? target.getContext("2d");
+  const ctx = context ?? target.getContext("2d", { willReadFrequently: true });
+  function ready() {
+    return Boolean(ctx && !ctx.isContextLost?.());
+  }
   function paint(image) {
+    if (!ready()) return false;
     if (target.width !== image.width || target.height !== image.height) {
       target.width = image.width;
       target.height = image.height;
     }
     ctx.putImageData(image, 0, 0);
+    return ready();
   }
-  // Publish a painted replacement in the same turn as device loss.
-  if (pixels) paint(pixels);
+  paint.ready = ready;
   if (target !== air) {
-    air.replaceWith(target);
+    const previous = air;
     air = target;
+    watch(target);
+    // Publish a painted replacement in the same turn as device loss.
+    paint.painted = pixels ? paint(pixels) : false;
+    previous.replaceWith(target);
+  } else {
+    paint.painted = pixels ? paint(pixels) : false;
   }
   return paint;
 }
-async function renderer() {
+async function renderer(watch, onStale) {
   let device;
   try {
     const adapter = await navigator.gpu?.requestAdapter();
-    if (!adapter) return canvas2d();
+    if (!adapter) return canvas2d(undefined, watch);
     device = await adapter.requestDevice();
     const format = navigator.gpu.getPreferredCanvasFormat();
     const module = device.createShaderModule({
@@ -169,7 +179,10 @@ async function renderer() {
       }),
       device.lost.then(() => null),
     ]);
-    if (!pipeline) return canvas2d();
+    if (!pipeline) {
+      device.destroy();
+      return canvas2d(undefined, watch);
+    }
     const clock = device.createBuffer({ size: 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     const gpu = air.getContext("webgpu");
     if (!gpu) throw Error();
@@ -179,7 +192,8 @@ async function renderer() {
     function recover() {
       if (fallback) return;
       cancelAnimationFrame(frame);
-      fallback = canvas2d(latest);
+      fallback = canvas2d(latest, watch);
+      if (!fallback.painted) onStale();
       device.destroy();
     }
     void device.lost.then(recover);
@@ -203,7 +217,7 @@ async function renderer() {
         recover();
       }
     }
-    return (pixels) => {
+    function paint(pixels) {
       latest = pixels;
       if (fallback) return fallback(pixels);
       cancelAnimationFrame(frame);
@@ -211,7 +225,7 @@ async function renderer() {
         device.pushErrorScope("validation");
       } catch {
         recover();
-        return;
+        return fallback ? fallback.painted : false;
       }
       try {
         const { width, height } = pixels;
@@ -237,26 +251,29 @@ async function renderer() {
         device.queue.writeTexture({ texture }, pixels.data, { bytesPerRow: width * 4 }, [width, height]);
         // The first presentation must use the configured dimensions in a browser frame.
         frame = requestAnimationFrame(draw);
+        return true;
       } catch {
         recover();
+        return fallback ? fallback.painted : false;
       } finally {
         void device.popErrorScope().then((error) => {
           if (error) recover();
         }, recover);
       }
-    };
+    }
+    paint.ready = () => (fallback ? fallback.ready() : true);
+    return paint;
   } catch {
     device?.destroy();
-    return canvas2d();
+    return canvas2d(undefined, watch);
   }
 }
 export async function setup(select) {
-  const [coast, paint] = await Promise.all([rings, renderer(), relief]);
-  let w,
-    height,
-    scale,
-    cx,
-    cy,
+  let w = 0,
+    height = 0,
+    scale = 1,
+    cx = 0,
+    cy = 0,
     zoom = 1,
     dx = 0,
     dy = 0,
@@ -265,13 +282,70 @@ export async function setup(select) {
     replay,
     pin,
     bestPin,
-    frame;
+    frame = 0,
+    coast,
+    paint;
+  let landVersion = 1,
+    landPainted = 0,
+    markersVersion = 0,
+    markersPainted = 0,
+    airVersion = 0,
+    airPainted = 0;
+  function watchCanvas(canvas, onLost, onRestored) {
+    // Do not preventDefault on Canvas 2D contextlost; canceling blocks browser restoration.
+    canvas.addEventListener("contextlost", () => {
+      onLost(canvas);
+    });
+    canvas.addEventListener("contextrestored", () => {
+      onRestored(canvas);
+    });
+  }
+  function watchAir(canvas) {
+    watchCanvas(
+      canvas,
+      (target) => {
+        if (target === air) airPainted = 0;
+      },
+      (target) => {
+        if (target !== air) return;
+        airPainted = 0;
+        schedule();
+      },
+    );
+  }
+  watchCanvas(
+    land,
+    () => {
+      landPainted = 0;
+    },
+    () => {
+      landPainted = 0;
+      schedule();
+    },
+  );
+  watchAir(air);
+  [coast, paint] = await Promise.all([
+    rings,
+    renderer(watchAir, () => {
+      airPainted = 0;
+      schedule();
+    }),
+    relief,
+  ]);
   const x = (lon) => cx + lon * scale,
     y = (lat) => cy - merc(lat) * scale;
   const at = (a, b) => [inverse((cy - b) / scale), (a - cx) / scale];
-  function base() {
+  function layout() {
     w = map.clientWidth;
     height = map.clientHeight;
+    scale = (w < 840 ? Math.max(5, height / 45) : Math.max(w / 78, height / 42)) * zoom;
+    cx = w * (w < 840 ? 0.6 : 0.62) + dx;
+    cy = height * 0.51 + merc(w < 840 ? 58.8 : 58) * scale + dy;
+  }
+  function paintLand() {
+    if (!coast || landPainted === landVersion || !w || !height) return;
+    const ctx = land.getContext("2d", { willReadFrequently: true });
+    if (!ctx || ctx.isContextLost?.()) return;
     const dpr = Math.min(2, devicePixelRatio);
     const width = Math.round(w * dpr);
     const rows = Math.round(height * dpr);
@@ -279,10 +353,6 @@ export async function setup(select) {
       land.width = width;
       land.height = rows;
     }
-    scale = (w < 840 ? Math.max(5, height / 45) : Math.max(w / 78, height / 42)) * zoom;
-    cx = w * (w < 840 ? 0.6 : 0.62) + dx;
-    cy = height * 0.51 + merc(w < 840 ? 58.8 : 58) * scale + dy;
-    const ctx = land.getContext("2d", { willReadFrequently: true });
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = "#050d19";
     ctx.fillRect(0, 0, w, height);
@@ -327,6 +397,7 @@ export async function setup(select) {
     ctx.lineWidth = 0.95;
     ctx.strokeStyle = "#80a6c4";
     ctx.stroke();
+    if (!ctx.isContextLost?.()) landPainted = landVersion;
   }
   function label(name, lat, lon, spot, active, west) {
     const item = document.createElement(spot ? "button" : "span");
@@ -400,18 +471,44 @@ export async function setup(select) {
     ])
       fits(label(...region));
   }
-  function redraw() {
-    if (!w || !height) return;
-    paint(atmosphere(data, h, replay, w, height, at));
+  function paintAir() {
+    if (!paint || !data || airPainted === airVersion || !w || !height) return;
+    if (!paint.ready()) return;
+    if (paint(atmosphere(data, h, replay, w, height, at))) airPainted = airVersion;
   }
-  function refresh() {
-    if (!data) return;
-    cancelAnimationFrame(frame);
-    frame = requestAnimationFrame(() => {
-      base();
+  function sync() {
+    if (frame) {
+      cancelAnimationFrame(frame);
+      frame = 0;
+    }
+    const resized = w !== map.clientWidth || height !== map.clientHeight;
+    layout();
+    if (resized) {
+      landVersion++;
+      if (data) {
+        markersVersion++;
+        airVersion++;
+      }
+    }
+    paintLand();
+    if (data && markersPainted !== markersVersion) {
       refreshMarkers();
-      redraw();
+      markersPainted = markersVersion;
+    }
+    paintAir();
+  }
+  function schedule() {
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      sync();
     });
+  }
+  function invalidate(layers = { land: true, markers: true, air: true }) {
+    if (layers.land) landVersion++;
+    if (layers.markers && data) markersVersion++;
+    if (layers.air && data) airVersion++;
+    schedule();
   }
   let drag;
   map.onpointerdown = (e) => {
@@ -428,7 +525,7 @@ export async function setup(select) {
   map.onpointerup = (e) => {
     if (!drag) return;
     map.style.transform = "";
-    refresh();
+    invalidate();
     if (Math.hypot(e.clientX - drag[0], e.clientY - drag[1]) < 5) {
       const bounds = map.getBoundingClientRect();
       const [lat, lon] = at(e.clientX - bounds.left, e.clientY - bounds.top);
@@ -439,7 +536,7 @@ export async function setup(select) {
   map.onpointercancel = () => {
     drag = null;
     map.style.transform = "";
-    refresh();
+    invalidate();
   };
   for (const [id, factor] of [
     ["plus", 1.32],
@@ -451,26 +548,31 @@ export async function setup(select) {
       dx = factor ? (dx * next) / zoom : 0;
       dy = factor ? (dy * next) / zoom : 0;
       zoom = next;
-      refresh();
+      invalidate();
     };
-  el("options").onchange = refresh;
+  el("options").onchange = () => invalidate({ land: false, markers: true, air: true });
   new ResizeObserver(() => {
-    if (data) refresh();
+    if (w !== map.clientWidth || height !== map.clientHeight) invalidate();
   }).observe(map);
-  land.addEventListener("contextrestored", refresh);
-  base();
+  layout();
+  sync();
   return (state, focus = false) => {
     const moved =
       pin !== state.pin || bestPin?.lat !== state.bestPin?.lat || bestPin?.lon !== state.bestPin?.lon || focus;
     ({ data, h, replay, pin, bestPin } = state);
     const resized = w !== map.clientWidth || height !== map.clientHeight;
-    if (resized) base();
+    if (resized || !w || !height) {
+      layout();
+      landVersion++;
+    }
     if (focus) {
       dx = (w < 840 ? 0.45 : 0.62) * w - x(pin.lon) + dx;
       dy = height * 0.56 - y(pin.lat) + dy;
-      base();
+      layout();
+      landVersion++;
     }
-    if (moved || resized) refreshMarkers();
-    redraw();
+    if (moved || resized || !markersVersion) markersVersion++;
+    airVersion++;
+    sync();
   };
 }
