@@ -25,7 +25,7 @@ await test("GET /health returns ok JSON", async () => {
 });
 
 import * as fc from "fast-check";
-import { read, tonight, H } from "../src/web/sky.js";
+import { read, tonight, effectiveCloud, H } from "../src/web/sky.js";
 const origin = "https://example.test";
 const get = (path, env = {}) => worker.fetch(new Request(origin + path), env);
 const post = (body, key) =>
@@ -83,22 +83,58 @@ await test("darkness and cloud cannot increase the chance of seeing aurora", asy
   assert.ok(tonight(forecast(40, 25), pin, start).clear);
   assert.equal(tonight(forecast(40, 26), pin, start).clear, undefined);
 });
-await test("scheduled ingestion archives real observations and reuses hourly clouds", async (t) => {
-  t.mock.method(Date, "now", () => start);
+await test("effective cloud opacity weights layers and falls back to total cloud", () => {
+  assert.equal(effectiveCloud(100, 0, 0, 100), 25);
+  assert.equal(effectiveCloud(100, 0, 100, 0), 65);
+  assert.equal(effectiveCloud(100, 100, 0, 0), 95);
+  assert.equal(effectiveCloud(0, 100, 100, 100), 0);
+  assert.equal(effectiveCloud(35, 100, 100, 100), 35);
+  assert.equal(effectiveCloud(54, 20, undefined, 5), 54);
+  assert.equal(effectiveCloud(73), 73);
+  assert.equal(effectiveCloud(undefined, 0, 100, 100), 100 * (1 - 0.35 * 0.75));
+  assert.ok(Math.abs(effectiveCloud(100, 20, 30, 40) - (1 - 0.81 * 0.805 * 0.9) * 100) < 1e-10);
+  const data = forecast(40, 100);
+  for (const [key, value] of [
+    ["cloudLow", 0],
+    ["cloudMid", 0],
+    ["cloudHigh", 100],
+  ]) {
+    data.places[0][key] = Array(49).fill(value);
+  }
+  assert.equal(read(data, 57, -3, 0, false).visible, 30);
+  assert.ok(tonight(data, pin, start).clear);
+});
+await test("scheduled ingestion archives quarter-hour snapshots, retains hourly frames and trims after 72h", async (t) => {
+  let now = start;
+  t.mock.method(Date, "now", () => now);
   const store = new Map();
   const SKY = {
     async get(key) {
-      return store.has(key)
-        ? { uploaded: new Date(start), body: store.get(key), json: async () => JSON.parse(store.get(key)) }
-        : null;
+      const entry = store.get(key);
+      return entry ? { ...entry, json: async () => JSON.parse(entry.body) } : null;
     },
-    async put(key, value) {
-      store.set(key, value);
+    async put(key, body, options) {
+      store.set(key, { uploaded: new Date(now), body, customMetadata: options?.customMetadata });
     },
   };
-  const time = new Date(start).toISOString();
+  const oldest = start - 72 * H;
+  const retain = start - 71 * H;
+  const legacy = { ...forecast(20, 50), mode: "live" };
+  const history = async () => (await get("/api/history", { SKY })).json();
+  assert.deepEqual(await history(), {});
+  await SKY.put(
+    "history.json",
+    JSON.stringify({
+      [retain]: { ...legacy, start: retain },
+      [oldest - H]: { ...legacy, start: oldest - H },
+      [oldest]: { ...legacy, start: oldest },
+    }),
+  );
   let count = 0;
+  let outage = false;
   t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (outage) throw Error("offline");
+    const time = new Date(now).toISOString();
     if (url.includes("ovation"))
       return Response.json({
         "Observation Time": time,
@@ -109,27 +145,68 @@ await test("scheduled ingestion archives real observations and reuses hourly clo
         ]),
       });
     if (url.includes("planetary")) return Response.json([{ estimated_kp: 4, time_tag: time }]);
+    if (url.includes("rtsw_mag")) return Response.json([{ time_tag: time, bz_gsm: -3, source: "ACE" }]);
+    if (url.includes("rtsw_wind"))
+      return Response.json([{ time_tag: time, proton_speed: 395, proton_density: 3.5, source: "DSCOVR" }]);
+    assert.match(url, /\/complete\?/);
     assert.match(options.headers["User-Agent"], /^ClearSkyAurora\//);
     count++;
     return Response.json({
       properties: {
+        meta: { updated_at: time },
         timeseries: Array.from({ length: 49 }, (_, h) => ({
           time: new Date(start + h * H).toISOString(),
-          data: { instant: { details: { cloud_area_fraction: h } } },
+          data: {
+            instant: {
+              details: {
+                cloud_area_fraction: h,
+                cloud_area_fraction_low: h / 2,
+                cloud_area_fraction_medium: h / 4,
+                cloud_area_fraction_high: h / 8,
+              },
+            },
+          },
         })),
       },
     });
   });
-  await worker.scheduled({}, { SKY });
-  await worker.scheduled({}, { SKY });
+  const run = () => worker.scheduled({}, { SKY });
+  await run();
+  assert.deepEqual(Object.keys(await history()).map(Number), [oldest, retain, start]);
+  const before = store.get("history.json");
+  now += 14 * 60000;
+  await run();
+  assert.equal(store.get("history.json"), before, "a second capture in the same bucket should not rewrite history");
+  now += 60000;
+  await run();
   assert.equal(count, 120);
   const data = await (await get("/api/live", { SKY })).json();
   assert.equal(data.mode, "live");
   assert.equal(data.places.length, 120);
+  assert.equal(data.places[0].cloudLow.length, 49);
+  assert.equal(data.places[0].cloudLow[25], 13);
+  assert.equal(data.places[0].cloudMid[25], 6);
+  assert.equal(data.places[0].cloudHigh[25], 3);
   assert.equal(read(data, 57, -3, 0, false).aurora, 42);
-  const history = await (await get("/api/history", { SKY })).json();
-  assert.deepEqual(history[start].places[0].cloud, [0]);
-  assert.equal(read({ ...data, start: start + H, history }, 57, -3, -1, true).aurora, 42);
+  const frames = await history();
+  assert.deepEqual(Object.keys(frames).map(Number), [retain, start, now]);
+  assert.equal(frames[now].start, now);
+  assert.deepEqual(frames[start].places[0].cloud, [0]);
+  assert.deepEqual(frames[start].places[0].cloudLow, [0]);
+  assert.equal(frames[now].bz, -3);
+  assert.equal(frames[now].bzObserved, now);
+  assert.equal(frames[now].speed, 395);
+  assert.equal(frames[now].density, 3.5);
+  assert.equal(frames[now].windObserved, now);
+  assert.equal(frames[now].source, "DSCOVR");
+  assert.equal(frames[now].bzSource, "ACE");
+  const replay = { ...data, start: start + H, history: frames };
+  assert.equal(read(replay, 57, -3, -1, true).aurora, 42);
+  assert.throws(() => read(replay, 57, -3, -0.5, true), /No observation/);
+  outage = true;
+  now += 30 * 60000;
+  await run();
+  assert.deepEqual(await history(), frames, "a feed outage must leave a gap");
 });
 await test("invalid plans, coordinates, thresholds and non-test configuration never reach Stripe", async (t) => {
   const network = t.mock.method(globalThis, "fetch", async () => {
@@ -259,6 +336,7 @@ await test("WebGPU cold load paints the land basemap and aurora/cloud overlay", 
       { width: 390, height: 844 },
     ]) {
       const page = await browser.newPage({ viewport });
+      await page.route("**/api/grid", (route) => route.fulfill({ status: 503, body: "" }));
       await page.goto("http://localhost:" + port + "/", { waitUntil: "networkidle" });
       await page.waitForFunction(
         () =>
@@ -339,29 +417,69 @@ await test("the stylesheet loads both local WOFF2 faces by URL", async () => {
     }
   }
 });
-await test("Bz uses the latest valid GSM reading and drops stale or missing samples", async (t) => {
+await test("solar wind uses valid recent GSM and plasma samples independently", async (t) => {
   t.mock.method(Date, "now", () => start);
-  const stamp = new Date(start).toISOString().slice(0, 19);
-  const stale = new Date(start - 15 * 60000).toISOString();
-  let primary = true;
-  let backup = true;
+  const stamp = (age) => new Date(start - age * 60000).toISOString().slice(0, 19);
+  const goodWind = { time_tag: stamp(4), proton_speed: 414.5, proton_density: 5.6, source: "DSCOVR" };
+  const inactiveWind = { ...goodWind, time_tag: stamp(2), active: false, proton_speed: 499, source: "ACE" };
+  let realtime = true;
+  let legacy = true;
+  let wind = [
+    { ...goodWind, time_tag: stamp(31) },
+    inactiveWind,
+    goodWind,
+    { ...goodWind, time_tag: stamp(1), proton_speed: -1 },
+    { ...goodWind, time_tag: stamp(0), proton_density: null },
+    { ...goodWind, time_tag: stamp(-1) },
+  ];
   t.mock.method(globalThis, "fetch", async (url) => {
-    if (url.endsWith("/mag-1-day.json"))
+    if (url.endsWith("rtsw_wind_1m.json")) return Response.json(wind);
+    if (url.endsWith("rtsw_mag_1m.json") && realtime)
+      return Response.json([
+        { time_tag: stamp(15), bz_gsm: 1.2, active: true },
+        { time_tag: stamp(1), bz_gsm: 0, active: true, source: "ACE" },
+        { time_tag: stamp(0), bz_gsm: -17.5, active: false },
+        { time_tag: stamp(0), bz_gsm: -6.3, overall_quality: 1 },
+      ]);
+    if (url.endsWith("mag-1-day.json") && legacy)
       return Response.json([
         ["time_tag", "bz_gsm"],
-        [stamp, primary ? "-4.33" : null],
-        [stale, "1.2"],
+        [stamp(15), "1.2"],
+        [stamp(2), "-4.33"],
+        [stamp(1), null],
       ]);
-    if (!backup) throw Error("offline");
-    return Response.json([
-      { time_tag: stamp, bz_gsm: 0, active: true },
-      { time_tag: stamp, bz_gsm: 8, active: false },
-    ]);
+    return new Response(null, { status: 503 });
   });
   const bz = async () => (await get("/api/bz")).json();
-  assert.deepEqual(await bz(), { bz: -4.33, observed: start });
-  primary = false;
-  assert.deepEqual(await bz(), { bz: 0, observed: start });
-  backup = false;
-  assert.deepEqual(await bz(), { bz: null, observed: null });
+  assert.deepEqual(await bz(), {
+    bz: 0,
+    observed: start - 60000,
+    bzSource: "ACE",
+    speed: 414.5,
+    density: 5.6,
+    windObserved: start - 4 * 60000,
+    source: "DSCOVR",
+  });
+  realtime = false;
+  wind = [inactiveWind, { ...inactiveWind, time_tag: stamp(3) }];
+  assert.deepEqual(await bz(), {
+    bz: -4.33,
+    observed: start - 2 * 60000,
+    bzSource: null,
+    speed: 499,
+    density: 5.6,
+    windObserved: start - 2 * 60000,
+    source: "ACE",
+  });
+  legacy = false;
+  wind = [{ ...inactiveWind, time_tag: stamp(30) }];
+  assert.deepEqual(await bz(), {
+    bz: null,
+    observed: null,
+    bzSource: null,
+    speed: null,
+    density: null,
+    windObserved: null,
+    source: null,
+  });
 });

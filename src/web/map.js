@@ -38,7 +38,7 @@ function fog(x, y) {
 let texture;
 function atmosphere(data, h, replay, w, height, at) {
   const W = Math.min(w, 960),
-    Y = Math.round((height * W) / w);
+    Y = Math.max(1, Math.round((height * W) / w));
   const origin = at(0, 0);
   const key = [W, Y, ...origin, ...at(w, height)].join();
   const changed = texture?.key !== key;
@@ -103,7 +103,7 @@ function atmosphere(data, h, replay, w, height, at) {
           (o.aurora * o.dark * (1 - a) + p.aurora * p.dark * a) * b) /
         100;
       const green = show ? Math.sqrt(v) * shape[offset + 1] : 0;
-      const violet = show ? Math.sqrt(raw) * shape[offset + 2] * (1 - clamp(green)) : 0;
+      const violet = show ? Math.sqrt(raw * (1 - c)) * shape[offset + 2] * (1 - clamp(green)) : 0;
       const grain = (noise[(i & 255) + ((j & 255) << 8)] - 0.5) * 9;
       buf[k] = grain + green * 27 + violet * 119 + deck * 72;
       buf[k + 1] = grain + green * 270 + violet * 63 + deck * 93;
@@ -156,61 +156,75 @@ async function renderer(onFallback) {
     });
     const gpu = air.getContext("webgpu");
     if (!gpu) throw Error();
-    gpu.configure({ device, format });
     const clock = device.createBuffer({ size: 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     let texture, group, frame, latest, fallback;
-    let dead = false;
-    const draw = (t) => {
-      if (dead) return;
-      device.queue.writeBuffer(clock, 0, new Float32Array([t / 1000]));
-      const encoder = device.createCommandEncoder();
-      const pass = encoder.beginRenderPass({
-        colorAttachments: [{ view: gpu.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store" }],
-      });
-      pass.setPipeline(pipeline);
-      pass.setBindGroup(0, group);
-      pass.draw(3);
-      pass.end();
-      device.queue.submit([encoder.finish()]);
-      if (!matchMedia("(prefers-reduced-motion: reduce)").matches) frame = requestAnimationFrame(draw);
-    };
-    const paint2d = () => {
-      if (fallback) return fallback;
-      dead = true;
+    const motion = matchMedia("(prefers-reduced-motion: reduce)");
+    const time = new Float32Array(1);
+    function recover() {
+      if (fallback) return;
       cancelAnimationFrame(frame);
       fallback = canvas2d();
-      return fallback;
-    };
-    void device.lost.then(() => {
-      if (dead) return;
-      const paint = paint2d();
-      if (latest) paint(latest);
+      if (latest) fallback(latest);
       onFallback?.();
-    });
-    const paint = (pixels) => {
-      latest = pixels;
-      if (dead) {
-        paint2d()(pixels);
-        return;
+      device.destroy();
+    }
+    void device.lost.then(recover);
+    device.addEventListener("uncapturederror", recover);
+    function draw(t) {
+      if (fallback) return;
+      try {
+        time[0] = t / 1000;
+        device.queue.writeBuffer(clock, 0, time);
+        const encoder = device.createCommandEncoder();
+        const pass = encoder.beginRenderPass({
+          colorAttachments: [{ view: gpu.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store" }],
+        });
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, group);
+        pass.draw(3);
+        pass.end();
+        device.queue.submit([encoder.finish()]);
+        if (!motion.matches) frame = requestAnimationFrame(draw);
+      } catch {
+        recover();
       }
+    }
+    return (pixels) => {
+      latest = pixels;
+      if (fallback) return fallback(pixels);
       cancelAnimationFrame(frame);
-      texture?.destroy();
-      texture = device.createTexture({
-        size: [air.width, air.height],
-        format: "rgba8unorm",
-        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-      });
-      device.queue.writeTexture({ texture }, pixels.data, { bytesPerRow: air.width * 4 }, [air.width, air.height]);
-      group = device.createBindGroup({
-        layout: pipeline.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: texture.createView() },
-          { binding: 1, resource: { buffer: clock } },
-        ],
-      });
-      draw(performance.now());
+      device.pushErrorScope("validation");
+      try {
+        const { width, height } = pixels;
+        const resized = texture?.width !== width || texture.height !== height;
+        if (resized) {
+          texture?.destroy();
+          gpu.configure({ device, format, alphaMode: "premultiplied" });
+          texture = device.createTexture({
+            size: [width, height],
+            format: "rgba8unorm",
+            usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+          });
+          group = device.createBindGroup({
+            layout: pipeline.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: texture.createView() },
+              { binding: 1, resource: { buffer: clock } },
+            ],
+          });
+        }
+        device.queue.writeTexture({ texture }, pixels.data, { bytesPerRow: width * 4 }, [width, height]);
+        draw(performance.now());
+        // Present again after Chromium has applied the new backing dimensions.
+        if (resized && motion.matches && !fallback) frame = requestAnimationFrame(draw);
+      } catch {
+        recover();
+      } finally {
+        void device.popErrorScope().then((error) => {
+          if (error) recover();
+        }, recover);
+      }
     };
-    return paint;
   } catch {
     return canvas2d();
   }
@@ -350,6 +364,7 @@ export async function setup(select) {
       fits(label(...region));
   }
   function redraw() {
+    if (!w || !height) return;
     const pixels = atmosphere(data, h, replay, w, height, at);
     if (air.width !== pixels.width || air.height !== pixels.height) {
       air.width = pixels.width;

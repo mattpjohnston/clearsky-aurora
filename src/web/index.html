@@ -38,7 +38,7 @@
     <script type="module" src="/app.js"></script>
   </head>
   <body>
-    <header>
+    <header inert>
       <h1>
         <svg viewBox="0 0 48 40" aria-hidden="true">
           <path
@@ -59,9 +59,9 @@
         Alerts
       </button>
     </header>
-    <main>
+    <main inert>
       <div id="stage">
-        <div id="map" aria-label="Aurora visibility map">
+        <div id="map" role="region" aria-label="Aurora visibility map">
           <canvas id="land"></canvas><canvas id="air"></canvas>
           <div id="markers"></div>
         </div>
@@ -76,7 +76,7 @@
       <section id="panel">
         <button id="status">Loading</button>
         <div id="overview">
-          <h2>Tonight’s outlook</h2>
+          <h2 id="outlook">Tonight’s outlook</h2>
           <dl class="metrics">
             <div>
               <dt>Kp index</dt>
@@ -90,10 +90,18 @@
               <dt>UK peak aurora</dt>
               <dd id="peak">—</dd>
             </div>
+            <div>
+              <dt>Solar wind</dt>
+              <dd id="speed">—</dd>
+            </div>
+            <div>
+              <dt>Density</dt>
+              <dd id="density">—</dd>
+            </div>
           </dl>
           <button id="best">
-            <span>Best clear window tonight</span>
-            <b id="bestName">Checking skies</b>
+            <span id="bestLabel">Best clear window tonight</span>
+            <b id="bestName">—</b>
             <span id="windowTime"></span><i data-icon="arrow"></i>
           </button>
           <button id="choose" data-icon="pin">Find a dark sky spot</button>
@@ -104,13 +112,15 @@
           <span id="coords"></span>
           <strong id="verdict"></strong>
           <p id="reason"></p>
+          <div id="cloudLayers" hidden></div>
           <div id="night"></div>
           <div class="actions">
             <button id="save" data-icon="pin">Save pin</button>
             <button id="export" data-icon="download">Export 4K card</button>
           </div>
         </div>
-        <div id="ages" hidden><span id="noaaAge"></span><span id="metAge"></span></div>
+        <p id="archive" role="status" hidden></p>
+        <div id="ages"><span id="noaaAge"></span><span id="metAge"></span><span id="windAge"></span></div>
       </section>
       <section id="timeline" aria-label="Viewing conditions">
         <div id="controls">
@@ -121,7 +131,9 @@
           </div>
           <button id="target" data-icon="pin"></button>
           <div id="legend">
-            <span>Aurora <b id="aVal"></b></span><span>Cloud <b id="cVal"></b></span><span>Moon <b id="mVal"></b></span>
+            <span>Aurora <b id="aVal">—</b></span
+            ><span>Cloud <b id="cVal">—</b></span
+            ><span>Moon <b id="mVal">—</b></span>
           </div>
           <output id="stamp" for="hour"></output>
         </div>
@@ -186,16 +198,16 @@
       <div id="info" hidden>
         <p id="freshness"></p>
         <p>
-          Green shows where dark, clear skies coincide with higher aurora probability. Purple shows aurora activity even
-          where clouds block the view. Clouds appear in slate blue.
+          Green and violet show aurora activity after accounting for cloud and darkness. Clouds appear in slate blue.
         </p>
         <p>
           We multiply aurora probability by clear sky fraction and darkness. Moon illumination is shown separately. We
           estimate cloud cover between forecast sites. UK peak covers sampled UK locations.
         </p>
         <p>
-          For later hours we hold the latest aurora grid constant. The 72h replay uses hourly observations. If any are
-          missing, Demo replay shows a simulated storm. Demo data is for exploration only.
+          For later hours we hold the latest aurora grid constant. Replay steps through recorded frames. Breaks in the
+          lines indicate gaps. Demo replay simulates a storm only in demo mode. We estimate opacity by treating low
+          cloud as 95% opaque, mid cloud as 65% and high cloud as 25%. Where layers are missing we use total cover.
         </p>
         <p>
           Source ages show the oldest sample in each feed. Times are UTC. Drag to pan or select a point for its viewing

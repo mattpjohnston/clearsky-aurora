@@ -18,9 +18,18 @@ export function darkWindow(pin, start) {
   }
   return from ? [from, to] : null;
 }
+export function effectiveCloud(total, low, mid, high) {
+  if (![low, mid, high].every(Number.isFinite)) return total;
+  const transmission = (1 - (0.95 * low) / 100) * (1 - (0.65 * mid) / 100) * (1 - (0.25 * high) / 100);
+  return Math.max(0, Math.min(100, total ?? 100, (1 - transmission) * 100));
+}
 export function read(data, lat, lon, h, replay) {
   const time = data.start + h * H;
-  if (replay && data.history) return read(data.history[time], lat, lon, 0, false);
+  if (replay && data.mode !== "demo") {
+    const frame = data.history?.[time];
+    if (!frame?.field) throw new RangeError("No observation at this time");
+    return read(frame, lat, lon, 0, false);
+  }
   const elevation = sun(lat, lon, time);
   const dark = Math.min(1, Math.max(0, (-6 - elevation) / 12));
   const moon = 50 - 50 * Math.cos((2 * Math.PI * (time - Date.UTC(2000, 0, 6, 18, 14))) / (29.53059 * 24 * H));
@@ -40,21 +49,30 @@ export function read(data, lat, lon, h, replay) {
     : lat < 40 || lat > 78 || lon < -35 || lon > 45
       ? 0
       : (data.field[(Math.round(lat) - 40) * 81 + Math.round(lon) + 35] ?? 0);
-  let total = 0,
+  let low = 0,
+    mid = 0,
+    high = 0,
+    total = 0,
     sum = 0;
   for (const place of data.places) {
     const w = 1 / (0.0001 + (lat - place.lat) ** 2 + ((lon - place.lon) * 0.5) ** 2) ** 1.5;
     total += w;
+    low += w * place.cloudLow?.[h];
+    mid += w * place.cloudMid?.[h];
+    high += w * place.cloudHigh?.[h];
     sum += w * (replay ? 45 + 40 * Math.cos(h * 0.36 + place.lat + place.lon) : place.cloud[h]);
   }
-  const cloud = sum / total;
-  return { aurora, cloud, moon, dark, time, visible: aurora * (1 - cloud / 100) * dark };
+  low /= total;
+  mid /= total;
+  high /= total;
+  const cloud = effectiveCloud(sum / total, low, mid, high);
+  return { aurora, cloud, low, mid, high, moon, dark, time, visible: aurora * (1 - cloud / 100) * dark };
 }
-export function tonight(data, pin, start) {
+export function tonight(data, pin, start, hours = 24) {
   let best, clear;
-  for (let h = 0; h <= 24; h++) {
+  for (let h = 0; h <= hours; h++) {
     const row = read(data, pin.lat, pin.lon, h, false);
-    if (row.time < Math.max(start, data.start) || row.time >= start + 24 * H || row.dark < 1) continue;
+    if (row.time < Math.max(start, data.start) || row.time >= start + hours * H || row.dark < 1) continue;
     if (!best || row.visible > best.visible) best = row;
     if (row.cloud <= 25 && (!clear || row.visible > clear.visible)) clear = row;
   }

@@ -393,16 +393,35 @@ dialog {
 }
 #overview {
   display: grid;
-  gap: var(--xl);
+  gap: var(--md);
 }
 .metrics {
   display: grid;
-  grid-template-columns: 1fr 1.55fr 1.2fr;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: var(--sm);
-}
-.metrics > div:last-child {
-  justify-self: end;
   text-align: right;
+}
+.metrics > div {
+  display: grid;
+  grid-template-rows: auto 1fr;
+  grid-column: span 2;
+}
+.metrics > div:nth-child(n + 4) {
+  grid-column: span 3;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--xs);
+}
+.metrics > div:nth-child(n + 4) dd {
+  font-size: var(--action);
+}
+.metrics dd small {
+  font-size: var(--small);
+}
+#bz {
+  font-size: var(--heading);
+  align-self: end;
 }
 .metrics dt {
   white-space: nowrap;
@@ -416,6 +435,7 @@ dialog {
   color: var(--subtle);
 }
 dd,
+#cloudLayers,
 #coords,
 #stamp,
 #ages time,
@@ -449,24 +469,31 @@ dd small,
 #peak small {
   font-size: var(--unit);
 }
-.metrics > div:nth-child(2) {
-  text-align: center;
-}
-#bz {
-  justify-content: center;
-}
-.metrics {
-  align-items: baseline;
-}
 .metrics dd {
   display: flex;
   align-items: baseline;
-}
-.metrics #peak {
   justify-content: end;
 }
-#bz small {
-  margin-left: var(--xs);
+.metrics {
+  align-items: stretch;
+}
+#cloudLayers,
+#archive {
+  font-size: var(--caption);
+  color: var(--subtle);
+  grid-column: 1/-1;
+  margin-top: var(--xs);
+}
+#cloudLayers {
+  display: flex;
+  justify-content: space-between;
+}
+#windAge {
+  width: 100%;
+  text-align: right;
+}
+#ages {
+  min-height: calc(var(--small) * var(--leading) * 2 + var(--md) + var(--xs) + var(--hair));
 }
 #peak {
   color: var(--primary);
@@ -488,9 +515,12 @@ dd small,
   align-self: center;
 }
 #best b {
-  font-size: var(--brand);
+  font-size: var(--heading);
   font-weight: var(--bold);
   line-height: var(--tight);
+}
+#windowTime {
+  min-height: calc(var(--caption) * var(--leading));
 }
 #best:hover {
   background: var(--panel);
@@ -518,11 +548,12 @@ dd small,
   gap: var(--xs);
   flex-wrap: wrap;
   padding-top: var(--md);
-  margin-top: var(--lg);
+  margin-top: var(--sm);
   border-top: var(--hair) solid var(--line);
   font-size: var(--small);
 }
 #ages time {
+  margin-left: var(--xs);
   color: var(--text);
 }
 #ages .stale {
@@ -884,6 +915,9 @@ input[type="checkbox"] {
     overflow-wrap: anywhere;
   }
   #windowTime {
+    gap: var(--xs);
+    justify-content: end;
+    min-height: 0;
     grid-area: 2/2;
     justify-self: end;
     align-self: center;
