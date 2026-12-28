@@ -2,8 +2,8 @@ import { read } from "./sky.js";
 const el = (id) => document.getElementById(id);
 const map = el("map"),
   land = el("land"),
-  air = el("air"),
   markers = el("markers");
+let air = el("air");
 const terrain = new Image();
 terrain.src = "RELIEF";
 const merc = (lat) => (Math.asinh(Math.tan((lat * Math.PI) / 180)) * 180) / Math.PI;
@@ -112,7 +112,24 @@ function atmosphere(data, h, replay, w, height, at) {
   }
   return pixels;
 }
-async function renderer() {
+async function renderer(onFallback) {
+  const canvas2d = () => {
+    let ctx = null;
+    try {
+      ctx = air.getContext("2d");
+    } catch {
+      ctx = null;
+    }
+    if (!ctx) {
+      const replacement = air.cloneNode(false);
+      replacement.width = air.width;
+      replacement.height = air.height;
+      air.replaceWith(replacement);
+      air = replacement;
+      ctx = air.getContext("2d");
+    }
+    return (pixels) => ctx.putImageData(pixels, 0, 0);
+  };
   try {
     const adapter = await navigator.gpu?.requestAdapter();
     if (!adapter) throw Error();
@@ -136,15 +153,18 @@ async function renderer() {
       vertex: { module, entryPoint: "vertex" },
       fragment: { module, entryPoint: "fragment", targets: [{ format }] },
     });
-    const ctx = air.getContext("webgpu");
-    ctx.configure({ device, format });
+    const gpu = air.getContext("webgpu");
+    if (!gpu) throw Error();
+    gpu.configure({ device, format });
     const clock = device.createBuffer({ size: 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    let texture, group, frame;
+    let texture, group, frame, latest, fallback;
+    let dead = false;
     const draw = (t) => {
+      if (dead) return;
       device.queue.writeBuffer(clock, 0, new Float32Array([t / 1000]));
       const encoder = device.createCommandEncoder();
       const pass = encoder.beginRenderPass({
-        colorAttachments: [{ view: ctx.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store" }],
+        colorAttachments: [{ view: gpu.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store" }],
       });
       pass.setPipeline(pipeline);
       pass.setBindGroup(0, group);
@@ -153,7 +173,25 @@ async function renderer() {
       device.queue.submit([encoder.finish()]);
       if (!matchMedia("(prefers-reduced-motion: reduce)").matches) frame = requestAnimationFrame(draw);
     };
-    return (pixels) => {
+    const paint2d = () => {
+      if (fallback) return fallback;
+      dead = true;
+      cancelAnimationFrame(frame);
+      fallback = canvas2d();
+      return fallback;
+    };
+    device.lost.then(() => {
+      if (dead) return;
+      const paint = paint2d();
+      if (latest) paint(latest);
+      onFallback?.();
+    });
+    const paint = (pixels) => {
+      latest = pixels;
+      if (dead) {
+        paint2d()(pixels);
+        return;
+      }
       cancelAnimationFrame(frame);
       texture?.destroy();
       texture = device.createTexture({
@@ -171,13 +209,14 @@ async function renderer() {
       });
       draw(performance.now());
     };
+    return paint;
   } catch {
-    const ctx = air.getContext("2d");
-    return (pixels) => ctx.putImageData(pixels, 0, 0);
+    return canvas2d();
   }
 }
 export async function setup(select) {
-  const [coast, paint] = await Promise.all([rings, renderer(), relief]);
+  let repaintLand = () => {};
+  const [coast, paint] = await Promise.all([rings, renderer(() => repaintLand()), relief]);
   let w,
     height,
     scale,
@@ -358,6 +397,13 @@ export async function setup(select) {
   el("options").onchange = refresh;
   window.addEventListener("resize", refresh);
   base();
+  // The first WebGPU present can drop the land bitmap painted before it. Repaint once that frame has landed.
+  repaintLand = () => base();
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => base());
+  });
+  setTimeout(() => base(), 250);
+  setTimeout(() => base(), 1000);
   return (state, focus = false) => {
     const moved = pin !== state.pin || focus;
     ({ data, h, replay, pin } = state);

@@ -2,6 +2,9 @@ import monoLicense from "./web/paper-mono-LICENSE.txt?raw";
 import sansLicense from "./web/inter-LICENSE.txt?raw";
 import relief from "./web/relief.jpg?inline";
 import { checkout } from "./checkout";
+import { ogPng } from "./og";
+import { faviconIco } from "./favicon";
+import faviconSvg from "./web/favicon.svg?raw";
 import { grid, latest, archive } from "./sky";
 import page from "./web/index.html?raw";
 import coast from "./coast.json?raw";
@@ -53,6 +56,21 @@ export default {
       const file = await env.SKY?.get("history.json");
       return new Response(file?.body ?? "{}", {
         headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=300" },
+      });
+    }
+    if (path === "/og.png" || path === "/favicon.ico" || path === "/favicon.svg") {
+      const body = path === "/og.png" ? ogPng() : path === "/favicon.ico" ? faviconIco() : faviconSvg;
+      return new Response(head ? null : body, {
+        headers: {
+          "Content-Type":
+            path === "/og.png"
+              ? "image/png"
+              : path === "/favicon.ico"
+                ? "image/x-icon"
+                : "image/svg+xml; charset=utf-8",
+          "Cache-Control": "public, max-age=86400",
+          "X-Content-Type-Options": "nosniff",
+        },
       });
     }
     const asset = assets.get(path);

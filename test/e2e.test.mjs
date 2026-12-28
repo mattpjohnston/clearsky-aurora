@@ -197,3 +197,112 @@ test("POST /api/checkout rejects rk_live_ keys with 503", async () => {
   );
   assert.equal(res.status, 503);
 });
+
+await test("social preview tags, 1200x630 PNG card and favicon", async () => {
+  const origin = "https://clearsky-aurora.matthewjohnston89.workers.dev";
+  const html = await (await get("/")).text();
+  const head = html.slice(0, html.indexOf("</head>"));
+  for (const tag of [
+    'property="og:title"',
+    'property="og:description"',
+    'property="og:type" content="website"',
+    `property="og:url" content="${origin}/"`,
+    `property="og:image" content="${origin}/og.png"`,
+    'property="og:image:width" content="1200"',
+    'property="og:image:height" content="630"',
+    'name="twitter:card" content="summary_large_image"',
+    'name="twitter:title"',
+    'name="twitter:description"',
+    `name="twitter:image" content="${origin}/og.png"`,
+    'rel="icon"',
+  ]) {
+    assert.ok(head.includes(tag), "missing " + tag);
+  }
+  const png = await get("/og.png");
+  assert.equal(png.status, 200);
+  assert.equal(png.headers.get("content-type"), "image/png");
+  const bytes = new Uint8Array(await png.arrayBuffer());
+  assert.ok(bytes.length > 1000);
+  assert.deepEqual([...bytes.slice(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  assert.equal(view.getUint32(16), 1200);
+  assert.equal(view.getUint32(20), 630);
+  const headPng = await worker.fetch(new Request(origin + "/og.png", { method: "HEAD" }), {});
+  assert.equal(headPng.status, 200);
+  assert.equal(headPng.headers.get("content-type"), "image/png");
+  const ico = await get("/favicon.ico");
+  assert.equal(ico.status, 200);
+  assert.match(ico.headers.get("content-type"), /image\/(x-icon|vnd.microsoft.icon)/);
+  assert.ok((await ico.arrayBuffer()).byteLength > 100);
+  const svg = await get("/favicon.svg");
+  assert.equal(svg.status, 200);
+  assert.match(svg.headers.get("content-type"), /image\/svg\+xml/);
+});
+
+await test("WebGPU cold load paints the land basemap and aurora/cloud overlay", async () => {
+  const { createServer } = await import("vite");
+  const { chromium } = await import("playwright");
+  const port = Number(process.env.E2E_PORT ?? 5194);
+  const server = await createServer({ server: { port, strictPort: true } });
+  await server.listen();
+  const browser = await chromium.launch({
+    args: [
+      "--enable-unsafe-webgpu",
+      "--enable-features=Vulkan",
+      "--use-angle=swiftshader",
+      "--use-webgpu-adapter=swiftshader",
+    ],
+  });
+  try {
+    for (const viewport of [
+      { width: 1280, height: 800 },
+      { width: 390, height: 844 },
+    ]) {
+      const page = await browser.newPage({ viewport });
+      await page.goto("http://localhost:" + port + "/", { waitUntil: "networkidle" });
+      await page.waitForFunction(
+        () =>
+          document.getElementById("status")?.textContent?.includes("Live") ||
+          document.getElementById("status")?.textContent?.includes("Demo"),
+      );
+      await page.waitForTimeout(8000);
+      const stats = await page.evaluate(async () => {
+        const adapter = await navigator.gpu?.requestAdapter();
+        const sample = (id) => {
+          const canvas = document.getElementById(id);
+          let ctx;
+          try {
+            ctx = canvas.getContext("2d");
+          } catch {
+            ctx = null;
+          }
+          if (!ctx) return { readable: false };
+          const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+          let opaque = 0;
+          let colored = 0;
+          let n = 0;
+          const colors = new Set();
+          for (let i = 0; i < data.length; i += 16) {
+            n++;
+            if (data[i + 3] > 0) opaque++;
+            if (data[i] || data[i + 1] || data[i + 2]) colored++;
+            colors.add(data[i] + "," + data[i + 1] + "," + data[i + 2]);
+          }
+          return { readable: true, opaque: opaque / n, colored: colored / n, distinct: colors.size };
+        };
+        return { adapter: !!adapter, land: sample("land"), air: sample("air") };
+      });
+      assert.equal(stats.adapter, true, "WebGPU adapter missing");
+      assert.equal(stats.land.readable, true);
+      assert.ok(stats.land.opaque > 0.95, "land transparent on cold load: " + JSON.stringify(stats.land));
+      assert.ok(stats.land.distinct > 20, "land has no coast/terrain detail: " + JSON.stringify(stats.land));
+      assert.equal(stats.air.readable, true, "overlay canvas not readable after fallback");
+      assert.ok(stats.air.colored > 0.5, "aurora/cloud overlay missing: " + JSON.stringify(stats.air));
+      assert.ok(stats.air.distinct > 20, "overlay lacks variation: " + JSON.stringify(stats.air));
+      await page.close();
+    }
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+});
