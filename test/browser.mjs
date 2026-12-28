@@ -1,3 +1,4 @@
+import { cold } from "./cold.mjs";
 import { createServer } from "vite";
 import { chromium } from "playwright";
 import AxeBuilder from "@axe-core/playwright";
@@ -24,6 +25,9 @@ try {
       const sizes = await page.evaluate(async () => {
         await document.fonts.ready;
         return {
+          clipped: Array.from(document.querySelectorAll("#panel, .metrics>div, #timeline"))
+            .filter((n) => n.scrollWidth > n.clientWidth || n.scrollHeight > n.clientHeight)
+            .map((n) => [n.id, n.scrollWidth, n.clientWidth, n.scrollHeight, n.clientHeight]),
           width: document.documentElement.scrollWidth,
           height: document.documentElement.scrollHeight,
           fonts: Array.from(document.fonts)
@@ -32,6 +36,7 @@ try {
             .sort(),
         };
       });
+      assert.deepEqual(sizes.clipped, []);
       assert.equal(sizes.width, width);
       assert.equal(sizes.height, height);
       assert.deepEqual(sizes.fonts, ["Instrument Sans", "Paper Mono"]);
@@ -53,7 +58,8 @@ try {
     await page.keyboard.press("Escape");
     assert.ok(await button("Use my location or postcode").evaluate((e) => e === document.activeElement));
     const map = page.locator("#map");
-    await map.click({ position: { x: Math.round(width * 0.61), y: Math.round(height * 0.46) } });
+    const bounds = await map.boundingBox();
+    await map.click({ position: { x: Math.round(bounds.width * 0.61), y: Math.round(bounds.height * 0.91) } });
     await page.getByRole("heading", { name: "Dropped pin" }).waitFor();
     await fits();
     await button("Save pin").click();
@@ -83,9 +89,30 @@ try {
       kpObserved: now - 2 * 60000,
       metUpdated: now - 12 * 60000,
     };
-    await page.route("**/api/grid", (r) => r.fulfill({ json: data }));
-    await page.route("**/api/bz", (r) => r.fulfill({ json: { bz: -12.5, observed: now } }));
-    await page.reload();
+    let demos = 0;
+    page.on("request", (req) => {
+      if (req.url().endsWith("/api/demo")) demos++;
+    });
+    let release;
+    const wait = new Promise((resolve) => {
+      release = resolve;
+    });
+    await page.route("**/api/grid", async (r) => {
+      await wait;
+      await r.fulfill({ json: data });
+    });
+    await page.route("**/api/bz", (r) =>
+      r.fulfill({
+        json: { bz: -12.5, observed: now, speed: 428, density: 3.5, source: "ACE", windObserved: now - 60000 },
+      }),
+    );
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.locator("#status").waitFor();
+    await page.evaluate(() => document.fonts.ready);
+    assert.equal(await page.locator("#kp").textContent(), "—");
+    assert.equal(await page.locator("#status").textContent(), "Loading");
+    const stage = await page.locator("#map").boundingBox();
+    release();
     await button("Live data").waitFor();
     await page.getByText("-12.5", { exact: false }).first().waitFor();
     assert.equal(await page.locator("#bz").textContent(), "-12.5nT");
@@ -93,6 +120,52 @@ try {
     assert.equal(await page.locator("#metAge").textContent(), "MET Norway 12m ago");
     await fits();
     await check();
+    assert.equal(demos, 0);
+    assert.equal(await page.locator("#speed").textContent(), "428km/s");
+    assert.equal(await page.locator("#density").textContent(), "3.5p/cm³");
+    assert.equal(await page.locator("#windAge").textContent(), "ACE 1m ago");
+    assert.deepEqual(await page.locator("#map").boundingBox(), stage);
+    const frames = {};
+    await page.route("**/api/history", (r) => r.fulfill({ json: frames }));
+    const replay = button("72h replay");
+    await replay.click();
+    await page.getByText("Archive building").waitFor();
+    await fits();
+    assert.equal(await replay.getAttribute("aria-pressed"), "false");
+    const frame = (minutes, kp) => {
+      const start = now - minutes * 60000;
+      frames[start] = {
+        ...data,
+        start,
+        kp,
+        places: data.places.map((p) => ({ ...p, cloud: [100], cloudLow: [0], cloudMid: [0], cloudHigh: [100] })),
+      };
+    };
+    frame(90, 2);
+    await replay.click();
+    await page.getByText("1 archived frame").waitFor();
+    assert.ok(await button("Play").isDisabled());
+    assert.equal(await page.locator("#kp").textContent(), "2.00");
+    assert.equal(await page.locator("#cVal").textContent(), "25%");
+    await button("48h forecast").click();
+    frame(0, 5);
+    frame(75, 3);
+    frame(15, 4);
+    await replay.click();
+    await page.getByText("4 archived frames (1h 30m)").waitFor();
+    const slider = page.getByRole("slider");
+    for (const stamp of ["20:30", "20:45", "21:45", "22:00"]) {
+      assert.ok((await slider.getAttribute("aria-valuetext")).includes(stamp));
+      await slider.press("ArrowRight");
+    }
+    assert.equal(await page.locator("#kp").textContent(), "5.00");
+    await fits();
+    await check();
+    await page.locator("#markers button").first().click();
+    assert.match(await page.locator("#cloudLayers").textContent(), /High 100%/);
+    await fits();
+    await button("48h forecast").click();
+    assert.equal(await page.locator("#status").textContent(), "Live data");
     data.metUpdated = now - 180 * 60000;
     await page.reload();
     await button("Stale data").waitFor();
@@ -102,6 +175,7 @@ try {
     await context.close();
     console.log(width, "passed");
   }
+  await cold(port);
 } finally {
   await browser.close();
   await server.close();

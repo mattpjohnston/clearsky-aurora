@@ -5,7 +5,7 @@ import { checkout } from "./checkout";
 import { ogPng } from "./og";
 import { faviconIco } from "./favicon";
 import faviconSvg from "./web/favicon.svg?raw";
-import { grid, latest, archive, magneticField } from "./sky";
+import { grid, latest, archive, solarWind } from "./sky";
 import page from "./web/index.html?raw";
 import coast from "./coast.json?raw";
 import css from "./web/style.css?raw";
@@ -52,7 +52,7 @@ export default {
         },
       });
     if (path === "/api/bz")
-      return Response.json(await magneticField(), { headers: { "Cache-Control": "public, max-age=60" } });
+      return Response.json(await solarWind(), { headers: { "Cache-Control": "public, max-age=60" } });
     if (path === "/health") return Response.json({ ok: true, service: "clearsky-aurora" });
     if (path === "/api/grid" || path === "/api/live" || path === "/api/demo") {
       const data =
@@ -63,7 +63,7 @@ export default {
     }
     if (path === "/api/history") {
       const file = await env.SKY?.get("history.json");
-      return new Response(file?.body ?? "{}", {
+      return new Response(head ? null : (file?.body ?? "{}"), {
         headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=300" },
       });
     }

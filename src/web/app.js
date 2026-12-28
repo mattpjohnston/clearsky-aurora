@@ -73,31 +73,59 @@ function reading(id, value, unit) {
 }
 function source(id, name, stamp, limit) {
   const age = Math.floor((Date.now() - stamp) / 60000);
+  const archived = !!currentFrame();
   const known = Number.isFinite(stamp) && age >= 0;
-  const stale = known && age >= limit;
+  const stale = !archived && known && age >= limit;
   const field = el(id);
   field.textContent = name + " ";
   const time = document.createElement("time");
-  time.textContent = known ? (stale ? "Stale " : "") + age + "m ago" : "Age unknown";
+  time.textContent =
+    known && archived
+      ? new Date(stamp).toISOString().slice(11, 16) + " UTC"
+      : known
+        ? (stale ? "Stale " : "") + age + "m ago"
+        : "Age unknown";
   if (known) time.dateTime = new Date(stamp).toISOString();
   time.classList.toggle("stale", stale);
   field.append(time);
   return stale || !known;
 }
 let magnetic = null;
+let frames = [];
+function currentFrame() {
+  return state.replay ? frames[state.h] : undefined;
+}
 function showStatus() {
-  const { data, h, replay } = state;
+  const { h, replay } = state;
+  const frame = currentFrame();
+  const data = frame ?? state.data;
   const demo = data.mode === "demo";
-  const hasBz = !demo && magnetic?.bz != null && Date.now() - magnetic.observed < 15 * 60000;
-  if (hasBz) reading("bz", magnetic.bz.toFixed(1), "nT");
+  const wind = frame ?? magnetic;
+  const bzTime = frame ? frame.bzObserved : wind?.observed;
+  const hasBz = !demo && Number.isFinite(wind?.bz) && (frame || Date.now() - bzTime < 15 * 60000);
+  if (hasBz) reading("bz", wind.bz.toFixed(1), "nT");
   else set("bz", "—");
+  const plasma =
+    !demo &&
+    Number.isFinite(wind?.speed) &&
+    Number.isFinite(wind.density) &&
+    (frame || Date.now() - wind.windObserved < 30 * 60000);
+  if (plasma) {
+    reading("speed", Math.round(wind.speed), "km/s");
+    reading("density", wind.density.toFixed(1), "p/cm³");
+    source("windAge", wind.source || "NOAA plasma", wind.windObserved, 30);
+  } else {
+    set("speed", "—");
+    set("density", "—");
+    set("windAge", "");
+  }
   el("ages").hidden = demo;
-  const noaa = Math.min(Date.parse(data.observed), data.kpObserved ?? Infinity, hasBz ? magnetic.observed : Infinity);
+  const noaa = Math.min(Date.parse(data.observed), data.kpObserved ?? Infinity, hasBz ? bzTime : Infinity);
   const oldSolar = !demo && source("noaaAge", "NOAA", noaa, 60);
   const oldMet = !demo && source("metAge", "MET Norway", data.metUpdated, 180);
   const stale = data.mode === "stale" || oldMet || oldSolar;
   const label = replay
-    ? data.history
+    ? frame
       ? "Archive"
       : "Demo replay"
     : demo
@@ -116,19 +144,28 @@ function showStatus() {
       : (stale ? "Readings may be out of date. " : "") + "NOAA aurora observation " + data.observed + ".",
   );
 }
-function overview() {
-  const { data } = state;
-  const places = data.places.filter((_, i) => i < 8 || [17, 19, 21, 22, 23].includes(i));
-  start = new Date(data.start).setUTCHours(12, 0, 0, 0);
-  if (data.start < start - 5 * H) start -= 24 * H;
+const ukPlaces = (data) => data.places.filter((_, i) => i < 8 || [17, 19, 21, 22, 23].includes(i));
+function measurements(data) {
+  const places = ukPlaces(data);
   set("kp", data.kp.toFixed(2));
   reading("peak", Math.round(Math.max(...places.map((p) => read(data, p.lat, p.lon, 0, false).aurora))), "%");
-  best = places
-    .map((p) => ({ p, ...tonight(data, p, start) }))
-    .filter((b) => b.clear?.visible > 0)
-    .sort((a, b) => b.clear.visible - a.clear.visible)[0];
-  set("bestName", best?.p.name ?? "None forecast");
-  if (best) parts("windowTime", time(best.clear.time) + " UTC", pct(best.clear.cloud) + " cloud");
+}
+function overview() {
+  const { data } = state;
+  const places = ukPlaces(data);
+  start = new Date(data.start).setUTCHours(12, 0, 0, 0);
+  if (data.start < start - 5 * H) start -= 24 * H;
+  const findWindow = (from, hours) =>
+    places
+      .map((p) => ({ p, ...tonight(data, p, from, hours) }))
+      .filter((b) => b.clear?.visible > 0)
+      .sort((a, b) => b.clear.visible - a.clear.visible)[0];
+  best = findWindow(start, 24);
+  set("bestLabel", best ? "Best clear window tonight" : "Best clear window");
+  if (!best) best = findWindow(data.start, 48);
+  set("bestName", best?.p.name ?? "No clear window in 48h");
+  if (best)
+    parts("windowTime", date(best.clear.time), time(best.clear.time) + " UTC", pct(best.clear.cloud) + " cloud");
   else set("windowTime", "");
 }
 function updateDetails() {
@@ -156,11 +193,11 @@ function chart() {
   const w = (canvas.width = canvas.clientWidth * 2),
     height = (canvas.height = canvas.clientHeight * 2);
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  const count = innerWidth < 840 ? 4 : 8;
+  const count = Math.min(series.length - 1, innerWidth < 840 ? 4 : 8);
   el("ticks").replaceChildren();
   for (let i = 0; i <= count; i++) {
     const t = document.createElement("span");
-    const row = series[(i * (series.length - 1)) / count];
+    const row = series[Math.round((i * (series.length - 1)) / (count || 1))];
     t.textContent = i === 0 && !state.replay ? "Now" : time(row.time);
     el("ticks").append(t);
   }
@@ -169,16 +206,19 @@ function chart() {
 function plot(ctx, w, height, count, scale) {
   for (let i = 0; i <= count; i++) {
     ctx.fillStyle = tokenColor("grid");
-    ctx.fillRect((i * w) / count, 0, 2, height);
+    ctx.fillRect((i * w) / (count || 1), 0, 2, height);
   }
   for (const [key, color] of Object.entries(chartColors())) {
     const size = (key === "moon" ? 6 : 8) * scale;
     const points = series.map((p, i) => [
-      Math.round(((w - size) * i) / (series.length - 1) + size / 2),
+      Math.round(((w - size) * i) / Math.max(1, series.length - 1) + size / 2),
       Math.round((height - size) * (1 - p[key] / 100) + size / 2),
     ]);
     ctx.beginPath();
-    for (const [x, y] of points) ctx.lineTo(x, y);
+    points.forEach(([x, y], i) => {
+      if (!i || (currentFrame() && series[i].time - series[i - 1].time > H / 4)) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
     ctx.strokeStyle = color;
     ctx.lineWidth = (key === "aurora" ? 4 : 3) * scale;
     ctx.setLineDash(key === "moon" ? [9 * scale, 8 * scale] : []);
@@ -189,24 +229,45 @@ function plot(ctx, w, height, count, scale) {
 }
 function scrub(focus = false) {
   const { replay, h } = state;
-  const i = h + (replay ? 72 : 0),
+  const i = h,
     row = series[i];
   el("hour").value = i;
-  el("needle").style.left = (i / (series.length - 1)) * 100 + "%";
+  el("needle").style.left = (i / Math.max(1, series.length - 1)) * 100 + "%";
   const day = i === 0 && !replay ? "Now" : date(row.time);
   parts("stamp", day, time(row.time) + " UTC");
   el("hour").setAttribute("aria-valuetext", day + " " + time(row.time) + " UTC");
   reading("aVal", Math.round(row.aurora), "%");
   reading("cVal", Math.round(row.cloud), "%");
   reading("mVal", Math.round(row.moon), "%");
+  const frame = currentFrame();
+  measurements(frame ?? state.data);
+  const layers = [row.low, row.mid, row.high];
+  el("cloudLayers").hidden = !layers.every(Number.isFinite);
+  if (!el("cloudLayers").hidden)
+    parts("cloudLayers", "Low " + pct(row.low), "Mid " + pct(row.mid), "High " + pct(row.high));
+  if (frame) {
+    set("verdict", date(row.time) + " " + time(row.time) + " UTC");
+    parts("reason", pct(row.aurora) + " aurora", pct(row.cloud) + " cloud");
+    el("reason").classList.add("measure");
+    el("night").hidden = true;
+  }
   showStatus();
-  render?.(state, focus);
+  render?.(
+    frame ? { data: frame, h: 0, replay: false, pin: state.pin } : replay ? { ...state, h: h - 72 } : state,
+    focus,
+  );
 }
 function update(focus = false) {
   const { data, pin, replay } = state;
-  series = Array.from({ length: replay ? 73 : 49 }, (_, i) =>
-    read(data, pin.lat, pin.lon, i - (replay ? 72 : 0), replay),
-  );
+  series =
+    replay && frames.length
+      ? frames.map((frame) => read(frame, pin.lat, pin.lon, 0, false))
+      : Array.from({ length: replay ? 73 : 49 }, (_, i) => read(data, pin.lat, pin.lon, i - (replay ? 72 : 0), replay));
+  el("hour").max = series.length - 1;
+  el("hour").disabled = el("play").disabled = series.length === 1;
+  el("hour").ariaLabel = currentFrame() ? "Archived frame" : "Hour";
+  el("night").hidden = el("best").hidden = !!currentFrame();
+  set("outlook", currentFrame() ? "Recorded sky" : "Tonight’s outlook");
   set("target", pin.name);
   icon(el("target"));
   updateDetails();
@@ -285,6 +346,7 @@ function store() {
     set("message", "Pins will only last until you reload.");
   }
   updateDetails();
+  if (currentFrame()) scrub();
 }
 el("save").onclick = () => {
   const i = saved.findIndex((p) => coord(p) === coord(state.pin));
@@ -355,8 +417,14 @@ el("export").onclick = () => {
   const rows = [
     coord(state.pin) + "    " + new Date(row.time).toISOString().slice(0, 16).replace("T", " ") + " UTC",
     "",
-    Array.from(el("night").children, (s) => s.textContent).join("  "),
-    (state.data.mode === "demo" ? "Demo tonight" : state.data.mode === "stale" ? "Stale outlook" : "Tonight") +
+    currentFrame() ? el("archive").textContent : Array.from(el("night").children, (s) => s.textContent).join("  "),
+    (currentFrame()
+      ? "Recorded"
+      : state.data.mode === "demo"
+        ? "Demo tonight"
+        : state.data.mode === "stale"
+          ? "Stale outlook"
+          : "Tonight") +
       "   " +
       el("verdict").textContent +
       "   " +
@@ -371,17 +439,23 @@ el("export").onclick = () => {
   ctx.translate(200, 1320);
   plot(ctx, 3440, 330, 8, 2);
   ctx.fillStyle = tokenColor("text");
-  ctx.fillRect((3440 * Number(el("hour").value)) / (series.length - 1), 0, 5, 330);
+  ctx.fillRect((3440 * Number(el("hour").value)) / Math.max(1, series.length - 1), 0, 5, 330);
   ctx.font = "48px Paper Mono";
   ctx.textAlign = "center";
-  for (let i = 0; i <= 8; i++) ctx.fillText(time(series[(i * (series.length - 1)) / 8].time), 430 * i, 1730 - 1320);
+  const ticks = Math.min(8, series.length - 1);
+  for (let i = 0; i <= ticks; i++)
+    ctx.fillText(
+      time(series[Math.round((i * (series.length - 1)) / (ticks || 1))].time),
+      (3440 * i) / (ticks || 1),
+      410,
+    );
   ctx.restore();
   ctx.fillStyle = tokenColor("text");
   ctx.font = "54px Instrument Sans";
   ctx.fillText(
     el("replay").ariaPressed === "true"
-      ? state.data.history
-        ? "72h archive"
+      ? currentFrame()
+        ? "Recorded observations"
         : "Simulated 72h replay"
       : "48h projection   " + date(series[0].time) + " " + time(series[0].time) + " UTC",
     200,
@@ -409,26 +483,59 @@ el("play").onclick = () => {
   icon(el("play"), "pause");
   el("play").ariaLabel = "Pause";
   timer = setInterval(() => {
-    if (state.h === (state.replay ? 0 : 48)) state.h = state.replay ? -72 : 0;
-    else state.h++;
+    state.h = (state.h + 1) % series.length;
     scrub();
   }, 680);
 };
 el("hour").oninput = () => {
   stop();
-  state.h = +el("hour").value - (state.replay ? 72 : 0);
+  state.h = +el("hour").value;
   scrub();
 };
-for (const id of ["replay", "forecast"])
-  el(id).onclick = () => {
-    stop();
-    state.replay = id === "replay";
-    state.h = state.replay ? -72 : 0;
-    el("forecast").ariaPressed = String(!state.replay);
-    el("replay").ariaPressed = String(state.replay);
-    el("hour").max = state.replay ? 72 : 48;
-    update();
-  };
+function archiveMessage(message) {
+  el("archive").hidden = !message;
+  set("archive", message);
+}
+function switchView(replay) {
+  stop();
+  state.replay = replay;
+  state.h = 0;
+  el("forecast").ariaPressed = String(!replay);
+  el("replay").ariaPressed = String(replay);
+  update();
+}
+let request = 0;
+el("forecast").onclick = () => {
+  request++;
+  frames = [];
+  archiveMessage("");
+  switchView(false);
+};
+el("replay").onclick = async () => {
+  if (state.replay) return;
+  stop();
+  const id = ++request;
+  if (state.data.mode !== "demo") {
+    archiveMessage("Loading archive");
+    try {
+      const history = await get("history");
+      if (id !== request) return;
+      frames = Object.values(history)
+        .filter((f) => f.mode === "live" && f.field && f.start >= Date.now() - 72 * H && f.start <= Date.now())
+        .sort((a, b) => a.start - b.start);
+      if (!frames.length) return archiveMessage("Archive building");
+      const minutes = Math.round((frames.at(-1).start - frames[0].start) / 60000);
+      const span = [minutes >= 60 ? Math.floor(minutes / 60) + "h" : "", minutes % 60 ? (minutes % 60) + "m" : ""]
+        .filter(Boolean)
+        .join(" ");
+      archiveMessage(frames.length === 1 ? "1 archived frame" : frames.length + " archived frames (" + span + ")");
+    } catch {
+      if (id === request) archiveMessage("Archive unavailable");
+      return;
+    }
+  }
+  switchView(true);
+};
 window.addEventListener("resize", () => {
   if (series) chart();
 });
@@ -446,49 +553,50 @@ const get = async (path) => {
   if (!res.ok) throw Error();
   return res.json();
 };
-async function refresh() {
-  try {
-    const [data, history] = await Promise.all([get("grid"), get("history").catch(() => ({}))]);
-    if (data.mode === "live" && Array.from({ length: 73 }, (_, i) => history[data.start - i * H]).every(Boolean))
-      data.history = history;
-    if (data.mode === "demo" && state.data.mode !== "demo") throw Error("Live feeds unavailable");
-    state.data = data;
-    state.pin = data.places.find((p) => coord(p) === coord(state.pin)) ?? state.pin;
-    overview();
-    update();
-    if (data.mode === "live") {
-      magnetic = await get("bz").catch(() => null);
-      showStatus();
-    }
-  } catch {
-    if (state.data.mode === "live") state.data.mode = "stale";
-    showStatus();
-    updateDetails();
-  }
-}
 const ready = setup(select).catch(() => null);
-state.data = await get("demo").catch(async () => {
+async function refresh() {
+  let data;
   try {
-    return await get("grid");
+    data = await get("grid");
   } catch {
+    if (!state.data) data = await get("demo").catch(() => null);
+  }
+  if (!data && !state.data) {
     open("Map unavailable");
     set("message", "Check your connection and reload the page.");
-    throw Error("Forecast unavailable");
+    return;
   }
-});
-overview();
-state.pin = state.data.places[0];
-update();
+  if (state.data && (!data || (data.mode === "demo" && state.data.mode !== "demo"))) {
+    if (state.data.mode === "live") state.data.mode = "stale";
+    showStatus();
+    return;
+  }
+  if (state.replay && state.data.mode === "demo" && data.mode === "live") {
+    el("forecast").click();
+  }
+  state.data = data;
+  state.pin ??= data.places[0];
+  overview();
+  update();
+  document.querySelector("header").inert = false;
+  document.querySelector("main").inert = false;
+  if (data.mode === "live") {
+    magnetic = await get("bz").catch(() => null);
+    showStatus();
+  }
+}
+const loading = refresh();
 render = await ready;
-if (render) render(state);
-if (series) chart();
-else {
+if (render && state.data) scrub();
+await loading;
+if (!render) {
   open("Map unavailable");
   set("message", "Reload to try again. You can still choose a location and check its forecast.");
 }
-void refresh();
 setInterval(refresh, 300000);
-setInterval(showStatus, 60000);
+setInterval(() => {
+  if (state.data) showStatus();
+}, 60000);
 if (location.pathname.startsWith("/checkout/")) {
   open(location.pathname.endsWith("success") ? "Test checkout returned" : "Checkout cancelled");
   set("message", "No charges or alerts. Your saved pins are still on this device.");

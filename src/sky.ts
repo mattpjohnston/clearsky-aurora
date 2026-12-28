@@ -24,7 +24,10 @@ const places: [string, number, number][] = [
   ["Lewis", 58.2, -6.6],
   ["Belfast", 54.6, -5.93],
 ];
-const hour = 3600000;
+const minute = 60000;
+const hour = 60 * minute;
+const bucketSpan = 15 * minute;
+const historySpan = 72 * hour;
 const agent = "ClearSkyAurora/1.0 (+https://clearsky-aurora.matthewjohnston89.workers.dev)";
 async function read(url: string, ttl: number, signal: AbortSignal) {
   const cache = typeof caches === "undefined" ? undefined : caches.default;
@@ -48,41 +51,74 @@ function fresh(date: string, now: number, limit: number) {
 function utc(value: string) {
   return Date.parse(/[zZ]|[+-]\d\d:\d\d$/.test(value) ? value : value.replace(" ", "T") + "Z");
 }
-export async function magneticField() {
-  const base = "https://services.swpc.noaa.gov/";
-  const deadline = AbortSignal.timeout(3200);
-  for (const path of ["products/solar-wind/mag-1-day.json", "json/rtsw/rtsw_mag_1m.json"]) {
-    try {
-      const rows = await read(base + path, 60, deadline);
-      if (!Array.isArray(rows)) continue;
-      const column = Array.isArray(rows[0]) ? rows[0].indexOf("bz_gsm") : -1;
-      let latest = null;
-      for (const row of rows) {
-        if (!row || row.active === false || row.overall_quality > 0) continue;
-        const value = Array.isArray(row) ? row[column] : row.bz_gsm;
-        const time = Array.isArray(row) ? row[0] : row.time_tag;
-        if (typeof time !== "string" || !(typeof value === "number" || (typeof value === "string" && value.trim())))
-          continue;
-        const observed = utc(time),
-          bz = Number(value);
-        if (
-          Number.isFinite(bz) &&
-          Math.abs(bz) < 1000 &&
-          observed <= Date.now() &&
-          observed > Date.now() - 15 * 60000 &&
-          (!latest || observed > latest.observed)
-        )
-          latest = { bz, observed };
+const noaaBase = "https://services.swpc.noaa.gov/";
+async function magneticField(now: number, signal: AbortSignal) {
+  for (const path of ["json/rtsw/rtsw_mag_1m.json", "products/solar-wind/mag-1-day.json"]) {
+    const rows = await read(noaaBase + path, 60, signal).catch(() => null);
+    if (!Array.isArray(rows)) continue;
+    const column = Array.isArray(rows[0]) ? rows[0].indexOf("bz_gsm") : -1;
+    let latest = null;
+    for (const row of rows) {
+      if (!row || row.active === false || row.overall_quality > 0) continue;
+      const value = Array.isArray(row) ? row[column] : row.bz_gsm;
+      const time = Array.isArray(row) ? row[0] : row.time_tag;
+      if (typeof time !== "string" || !(typeof value === "number" || (typeof value === "string" && value.trim())))
+        continue;
+      const observed = utc(time);
+      const bz = Number(value);
+      if (
+        Number.isFinite(bz) &&
+        Math.abs(bz) < 1000 &&
+        observed <= now &&
+        observed > now - 15 * minute &&
+        (!latest || observed > latest.observed)
+      ) {
+        latest = { bz, observed, source: typeof row.source === "string" ? row.source : null };
       }
-      if (latest) return latest;
-    } catch {
-      if (deadline.aborted) break;
+    }
+    if (latest) return latest;
+  }
+  return null;
+}
+async function plasma(now: number, signal: AbortSignal) {
+  const rows = await read(noaaBase + "json/rtsw/rtsw_wind_1m.json", 60, signal).catch(() => null);
+  if (!Array.isArray(rows)) return null;
+  let latest = null;
+  for (const row of rows) {
+    if (!row || typeof row.time_tag !== "string") continue;
+    const { proton_speed: speed, proton_density: density } = row;
+    const observed = utc(row.time_tag);
+    if (
+      !(observed <= now && observed > now - 30 * minute) ||
+      !Number.isFinite(speed) ||
+      speed <= 0 ||
+      !Number.isFinite(density) ||
+      density <= 0
+    )
+      continue;
+    const active = row.active !== false;
+    if (!latest || (active && !latest.active) || (active === latest.active && observed > latest.observed)) {
+      latest = { speed, density, observed, active, source: typeof row.source === "string" ? row.source : null };
     }
   }
-  return { bz: null, observed: null };
+  return latest;
+}
+export async function solarWind() {
+  const now = Date.now();
+  const signal = AbortSignal.timeout(3200);
+  const [mag, wind] = await Promise.all([magneticField(now, signal), plasma(now, signal)]);
+  return {
+    bz: mag?.bz ?? null,
+    observed: mag?.observed ?? null,
+    bzSource: mag?.source ?? null,
+    speed: wind?.speed ?? null,
+    density: wind?.density ?? null,
+    windObserved: wind?.observed ?? null,
+    source: wind ? wind.source : (mag?.source ?? null),
+  };
 }
 async function noaa(now: number, signal: AbortSignal) {
-  const root = "https://services.swpc.noaa.gov/json/";
+  const root = noaaBase + "json/";
   const [map, list] = (await Promise.all(
     ["ovation_aurora_latest", "planetary_k_index_1m"].map((name) => read(root + name + ".json", 300, signal)),
   )) as [{ "Observation Time": string; coordinates: number[][] }, { estimated_kp: number; time_tag: string }[]];
@@ -104,27 +140,49 @@ async function noaa(now: number, signal: AbortSignal) {
   if (field.includes(-1)) throw Error();
   return { field, kp: latest.estimated_kp, observed: map["Observation Time"], kpObserved: utc(latest.time_tag) };
 }
+type CloudLayers = {
+  cloudLow?: number[];
+  cloudMid?: number[];
+  cloudHigh?: number[];
+};
+const cloudFields = {
+  cloud: "cloud_area_fraction",
+  cloudLow: "cloud_area_fraction_low",
+  cloudMid: "cloud_area_fraction_medium",
+  cloudHigh: "cloud_area_fraction_high",
+} as const;
+type CloudDetails = Partial<Record<(typeof cloudFields)[keyof typeof cloudFields], number>>;
+
 async function clouds(lat: number, lon: number, start: number, signal: AbortSignal) {
   const data = (await read(
-    "https://api.met.no/weatherapi/locationforecast/2.0/compact?lat=" + lat + "&lon=" + lon,
+    "https://api.met.no/weatherapi/locationforecast/2.0/complete?lat=" + lat + "&lon=" + lon,
     3600,
     signal,
   )) as {
     properties: {
       meta?: { updated_at?: string };
-      timeseries: { time: string; data: { instant: { details: { cloud_area_fraction: number } } } }[];
+      timeseries: { time: string; data: { instant: { details: CloudDetails } } }[];
     };
   };
-  const series = new Map(
-    data.properties.timeseries.map((row) => [Date.parse(row.time), row.data.instant.details.cloud_area_fraction]),
-  );
-  const updated = data.properties.meta?.updated_at;
-  const cloud = Array.from({ length: 49 }, (_, i) => {
-    const p = series.get(start + i * hour);
-    if (!percent(p)) throw Error();
-    return Math.round(p);
-  });
-  return { cloud, updated: updated ? Date.parse(updated) : null };
+  const series = new Map(data.properties.timeseries.map((row) => [Date.parse(row.time), row.data.instant.details]));
+  const hours = Array.from({ length: 49 }, (_, i) => series.get(start + i * hour));
+  function rounded(key: (typeof cloudFields)[keyof typeof cloudFields]) {
+    const values = hours.map((details) => details?.[key]);
+    return values.every(percent) ? values.map(Math.round) : undefined;
+  }
+  const cloud = rounded(cloudFields.cloud);
+  if (!cloud) throw Error();
+  const cloudLow = rounded(cloudFields.cloudLow);
+  const cloudMid = rounded(cloudFields.cloudMid);
+  const cloudHigh = rounded(cloudFields.cloudHigh);
+  const updated = Date.parse(data.properties.meta?.updated_at ?? "");
+  return {
+    cloud,
+    updated: Number.isFinite(updated) ? updated : null,
+    ...(cloudLow && { cloudLow }),
+    ...(cloudMid && { cloudMid }),
+    ...(cloudHigh && { cloudHigh }),
+  };
 }
 const lattice = places.slice();
 for (let i = 0; i < 96; i++) {
@@ -151,14 +209,14 @@ export async function grid(demo = false, scheduled = false, previous?: Snapshot)
               : demo || signal.aborted
                 ? null
                 : await clouds(lat, lon, start, signal).catch(() => null);
-          return { name, lat, lon, cloud: sample?.cloud, updated: sample?.updated };
+          return { name, lat, lon, sample };
         }),
       )),
     );
   }
   const solar = await space;
-  const live = solar && samples.slice(0, places.length).every((s) => s.cloud);
-  const updates = samples.filter((s) => s.cloud).map((s) => s.updated ?? NaN);
+  const live = solar && samples.slice(0, places.length).every((s) => s.sample?.cloud);
+  const updates = samples.filter((s) => s.sample?.cloud).map((s) => s.sample?.updated ?? NaN);
   const oldest = Math.min(...updates);
   return {
     start,
@@ -169,56 +227,74 @@ export async function grid(demo = false, scheduled = false, previous?: Snapshot)
     observed: live ? solar.observed : null,
     field: live ? solar.field : null,
     places: samples
-      .filter((s, i) => i < places.length || s.cloud)
-      .map(({ name, lat, lon, cloud, updated }, i) => ({
-        updated: live ? (updated ?? null) : null,
-        name,
-        lat,
-        lon,
-        cloud:
-          live && cloud
-            ? cloud
-            : Array.from({ length: 49 }, (_, h) => Math.round(10 + 76 * Math.sin(i * 1.3 + h * 0.21 - 0.6) ** 2)),
-      })),
+      .filter((s, i) => i < places.length || s.sample)
+      .map(({ name, lat, lon, sample }, i) =>
+        live && sample
+          ? { ...sample, name, lat, lon }
+          : {
+              name,
+              lat,
+              lon,
+              updated: null,
+              cloud: Array.from({ length: 49 }, (_, h) =>
+                Math.round(10 + 76 * Math.sin(i * 1.3 + h * 0.21 - 0.6) ** 2),
+              ),
+            },
+      ),
   };
 }
-
 type Snapshot = {
   start: number;
-  places: { name: string; lat: number; lon: number; updated: number | null; cloud: number[] }[];
-  kp: number;
-  observed: string | null;
-  field: number[] | null;
   mode: string;
+  observed: string | null;
+  kp: number;
+  field: number[] | null;
   kpObserved?: number | null;
   metUpdated?: number | null;
+  places: (CloudLayers & { name: string; lat: number; lon: number; updated: number | null; cloud: number[] })[];
 };
 export async function latest(bucket?: R2Bucket) {
   const obj = await bucket?.get("latest.json");
   if (obj && Date.now() - obj.uploaded.getTime() < 10 * 60000) {
     const data = await obj.json<Snapshot>();
-    if (data.metUpdated == null) data.metUpdated = obj.uploaded.getTime();
     if (data.start === Math.floor(Date.now() / hour) * hour) return data;
   }
   return undefined;
 }
-type History = Record<number, Snapshot>;
+type History = Record<
+  number,
+  Snapshot & Partial<Omit<Awaited<ReturnType<typeof solarWind>>, "observed"> & { bzObserved: number | null }>
+>;
 export async function archive(bucket: R2Bucket) {
+  const now = Date.now();
+  const key = Math.floor(now / bucketSpan) * bucketSpan;
   const earlier = await bucket.get("latest.json");
   const previous = await earlier?.json<Snapshot>();
-  if (previous && earlier) {
-    const fallback = earlier.uploaded.getTime();
-    if (previous.metUpdated == null) previous.metUpdated = fallback;
-    for (const p of previous.places) if (p.updated == null) p.updated = fallback;
-  }
-  const data = await grid(false, true, previous);
+  const [data, wind] = await Promise.all([grid(false, true, previous), solarWind()]);
   if (data.mode !== "live") return;
-  if (previous?.start !== data.start || previous.places.length !== lattice.length) {
+  const { observed: bzObserved, ...solar } = wind;
+  const snapshot = { ...data, ...solar, bzObserved };
+
+  const archived = earlier?.customMetadata?.["archivedBucket"];
+  if (archived !== String(key)) {
     const file = await bucket.get("history.json");
     const history = (await file?.json<History>()) ?? {};
-    for (const key of Object.keys(history)) if (Number(key) < data.start - 72 * hour) delete history[Number(key)];
-    history[data.start] = { ...data, places: data.places.map((p) => ({ ...p, cloud: p.cloud.slice(0, 1) })) };
-    await bucket.put("history.json", JSON.stringify(history));
+    for (const stamp of Object.keys(history)) {
+      if (Number(stamp) < now - historySpan) delete history[Number(stamp)];
+    }
+    history[key] ??= {
+      ...snapshot,
+      start: key,
+      places: data.places.map(({ cloud, cloudLow, cloudMid, cloudHigh, ...place }) => ({
+        ...place,
+        cloud: cloud.slice(0, 1),
+        ...(cloudLow && { cloudLow: cloudLow.slice(0, 1) }),
+        ...(cloudMid && { cloudMid: cloudMid.slice(0, 1) }),
+        ...(cloudHigh && { cloudHigh: cloudHigh.slice(0, 1) }),
+      })),
+    };
+    const ordered = Object.entries(history).sort(([a], [b]) => Number(a) - Number(b));
+    await bucket.put("history.json", JSON.stringify(Object.fromEntries(ordered)));
   }
-  await bucket.put("latest.json", JSON.stringify(data));
+  await bucket.put("latest.json", JSON.stringify(snapshot), { customMetadata: { archivedBucket: String(key) } });
 }
