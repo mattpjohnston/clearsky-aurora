@@ -284,7 +284,7 @@ try {
               : { status: "revoked", active: false },
       });
     });
-    await page.goto("http://localhost:" + port + "/checkout/success?session_id=cs_live_example");
+    await page.goto("http://localhost:" + port + "/checkout/success?session_id=cs_test_example");
     await page.getByText("Awaiting payment confirmation").waitFor();
     await page.getByText("Access confirmed").waitFor();
     assert.equal(
@@ -311,6 +311,61 @@ try {
     console.log(width, "passed");
   }
   await cold(port);
+  // Dedicated journey: alert signup, pricing, Stripe TEST-mode checkout to return page, and reload persistence.
+  {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await context.newPage();
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    await page.route("**/api/grid", (route) => route.fulfill({ status: 503, body: "" }));
+    const sessionId = "cs_test_" + crypto.randomUUID().replaceAll("-", "");
+    const accessToken = crypto.randomUUID();
+    let checkoutPayload = null;
+    await page.route("**/api/checkout", async (route) => {
+      checkoutPayload = route.request().postDataJSON();
+      return route.fulfill({ json: { url: "https://checkout.stripe.com/c/pay/" + sessionId } });
+    });
+    await page.route("https://checkout.stripe.com/c/pay/**", (route) =>
+      route.fulfill({
+        status: 303,
+        headers: { location: "http://localhost:" + port + "/checkout/success?session_id=" + sessionId },
+      }),
+    );
+    await page.route("**/api/entitlement?*", (route) =>
+      route.fulfill({
+        json: { status: "active", active: true, plan: "season_pass", token: accessToken },
+      }),
+    );
+    await page.goto("http://localhost:" + port);
+    await page.locator("#markers button").first().waitFor();
+    await page.getByRole("button", { name: "Alerts. Alert me only when skies are clear", exact: true }).click();
+    const options = await page.locator("#plan option").allTextContents();
+    assert.ok(
+      options.some((o) => o.includes("£9")),
+      "season pass pricing visible",
+    );
+    assert.ok(
+      options.some((o) => o.includes("£5")),
+      "monthly pricing visible",
+    );
+    await page.locator("#plan").selectOption("season_pass");
+    await page.locator("#channel").selectOption("Email");
+    await page.locator("#destination").fill("alerts@example.test");
+    await page.getByRole("button", { name: "Continue to checkout", exact: true }).click();
+    await page.waitForURL("**/checkout/success?session_id=" + sessionId);
+    assert.equal(checkoutPayload?.plan, "season_pass");
+    assert.equal(checkoutPayload?.channel, "Email");
+    assert.equal(checkoutPayload?.destination, "alerts@example.test");
+    await page.getByText("Access confirmed").waitFor();
+    const expectedAccessUrl = "http://localhost:" + port + "/checkout/success?token=" + accessToken;
+    assert.equal(await page.locator("#accessUrl").inputValue(), expectedAccessUrl);
+    await page.reload();
+    await page.getByText("Access confirmed").waitFor();
+    assert.equal(await page.locator("#accessUrl").inputValue(), expectedAccessUrl);
+    assert.deepEqual(errors, []);
+    await context.close();
+    console.log("checkout journey passed");
+  }
 } finally {
   await browser.close();
   await server.close();
