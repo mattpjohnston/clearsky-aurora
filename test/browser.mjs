@@ -1,15 +1,96 @@
 import { report, hub } from "./reports.mjs";
-import { cold } from "./cold.mjs";
+import { cold, isolatedStats } from "./cold.mjs";
 import { createServer } from "vite";
 import { chromium } from "playwright";
 import AxeBuilder from "@axe-core/playwright";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { mock } from "node:test";
 const port = Number(process.env.E2E_PORT ?? 5182);
+const origin = "http://localhost:" + port;
+
+async function checkReports(browser) {
+  const now = Date.UTC(2026, 11, 28, 22);
+  const places = [
+    {
+      name: "London",
+      lat: 51.51,
+      lon: -0.13,
+      // At 02:00, 26% low and 3% high cloud round to 25% opacity but exceed the clear limit.
+      cloud: [66, 57, 100, 27, 29, ...Array(44).fill(27)],
+      cloudHigh: [66, 57, 100, 0, 3, ...Array(44).fill(0)],
+      cloudMid: Array(49).fill(0),
+      cloudLow: [0, 0, 0, 27, 26, ...Array(44).fill(27)],
+    },
+  ];
+  const readings = { places, metUpdated: now - 3 * 3600000 };
+  const responses = new Map();
+  mock.timers.enable({ apis: ["Date"], now });
+  try {
+    for (const path of ["/", hub, "/tonight/london", "/tonight/edinburgh"])
+      responses.set(path, await (await report(path, "GET", "live", readings)).text());
+  } finally {
+    mock.timers.reset();
+  }
+  const home = (route) => route.fulfill({ contentType: "text/html", body: responses.get("/") });
+  // Read the Worker's raw HTML with no app.js to fill in missing readings or enable links.
+  const html = await browser.newPage({ javaScriptEnabled: false });
+  await html.route(origin + "/", home);
+  await html.goto(origin);
+  assert.ok(await html.getByRole("heading", { name: "Aurora possible in the UK" }).isVisible());
+  assert.equal(await html.locator("#kp").innerText(), "2.7/9");
+  assert.equal(await html.locator("#peak").innerText(), "42%");
+  const uk = html.getByRole("link", { name: "UK outlook" });
+  assert.ok(await uk.isVisible(), "UK outlook must be visible without JavaScript");
+  assert.equal(await uk.getAttribute("href"), hub);
+  await html.close();
+
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  await page.clock.setFixedTime(now);
+  await page.route(origin + "/?spot=london", home);
+  await page.route("**/api/grid", (r) => r.abort());
+  await page.route("**/api/bz", (r) => r.fulfill({ json: {} }));
+  let clouds;
+  for (const path of [hub, "/tonight/london"]) {
+    await page.route(origin + path, (r) => r.fulfill({ contentType: "text/html", body: responses.get(path) }));
+    await page.goto(origin + path);
+    assert.ok(await page.getByText(/Stale MET Norway.*3h ago/).isVisible());
+    assert.equal(await page.getByText("Cloud opacity", { exact: true }).locator("+ dd").innerText(), "17%");
+    clouds = await page.locator("tbody tr td:first-of-type").allTextContents();
+    assert.deepEqual(clouds.slice(0, 5), ["17%", "14%", "25%", "26%", "25%"]);
+    const clear = await page.locator("tbody tr.clear td:first-of-type").allTextContents();
+    assert.deepEqual(clear, ["17%", "14%", "25%"]);
+  }
+  const answer = await page.locator(".answer").textContent();
+  assert.match(answer, /Aurora possible in London on 28 Dec 2026.*17%.*NOAA.*22:00 UTC/);
+  assert.equal(await page.locator('meta[name="description"]').getAttribute("content"), answer);
+  await page.getByRole("link", { name: /London.*map/ }).click();
+  await page.locator("#markers button").first().waitFor();
+  assert.ok(await page.getByRole("heading", { name: "London", exact: true }).isVisible());
+  assert.equal(await page.locator("#target").textContent(), "London");
+  const slider = page.getByRole("slider");
+  for (const cloud of clouds) {
+    assert.equal(await page.locator("#cVal").textContent(), cloud);
+    await slider.press("ArrowRight");
+  }
+  assert.equal(await page.evaluate(() => document.documentElement.scrollHeight), 844);
+  await page.goBack();
+  await page.getByRole("link", { name: "Alerts" }).click();
+  assert.ok(
+    await page
+      .getByRole("dialog")
+      .getByRole("checkbox", { name: /London/ })
+      .isChecked(),
+  );
+  await page.close();
+  return responses;
+}
+
 const server = await createServer({ server: { port, strictPort: true } });
 await server.listen();
 const browser = await chromium.launch(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : {});
 try {
+  const reports = await checkReports(browser);
   for (const [width, height] of [
     [390, 844],
     [1280, 800],
@@ -54,6 +135,8 @@ try {
     }
     await page.locator("#markers button").first().waitFor();
     await page.getByText("Demo data", { exact: true }).waitFor();
+    const air = await isolatedStats(page, "air");
+    assert.ok(air.opaque > 0 && air.fraction > 0.5 && air.distinct > 20, `Cold #air: ${JSON.stringify(air)}`);
     assert.ok(await page.locator("#reset").isHidden());
     assert.equal(await page.locator("#key span:visible").count(), 3);
 
@@ -259,7 +342,9 @@ try {
     assert.equal(await page.locator("#target").textContent(), "London");
     await page.getByRole("button", { name: "London (clearest)", exact: true }).waitFor();
     assert.ok(await page.locator("#thumb").isVisible());
-    await page.getByRole("button", { name: /^Clearest dark spell London / }).click();
+    const spell = page.getByRole("button", { name: /^Clearest dark spell London / });
+    if (width === 390) assert.ok((await spell.boundingBox()).height >= 48, "Clearest spell must be 48px tall");
+    await spell.click();
     await page.getByRole("heading", { name: "London", exact: true }).waitFor();
     assert.equal(await page.locator("#target").textContent(), "London");
     assert.equal(await page.locator("#cVal").textContent(), "15%");
@@ -298,8 +383,7 @@ try {
     await page.keyboard.press("Escape");
     await page.waitForURL("http://localhost:" + port + "/");
     for (const path of [hub, "/tonight/edinburgh"]) {
-      const response = await report(path);
-      const body = await response.text();
+      const body = reports.get(path);
       await page.route("**" + path, (route) => route.fulfill({ contentType: "text/html; charset=utf-8", body }));
       await page.goto("http://localhost:" + port + path);
       await page.locator("table").waitFor();

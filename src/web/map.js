@@ -338,9 +338,9 @@ export async function setup(select) {
   function layout() {
     w = map.clientWidth;
     height = map.clientHeight;
-    scale = (w < 840 ? Math.max(5, height / 45) : Math.max(w / 78, height / 42)) * zoom;
+    scale = (w < 840 ? Math.max(5, height / 45) : clamp(w / 67, height / 36, height / 25)) * zoom;
     cx = w * (w < 840 ? 0.6 : 0.62) + dx;
-    cy = height * 0.51 + merc(w < 840 ? 58.8 : 58) * scale + dy;
+    cy = height * 0.51 + merc(w < 840 ? 58.8 : 56.75) * scale + dy;
   }
   function paintLand() {
     if (!coast || landPainted === landVersion || !w || !height) return;

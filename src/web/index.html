@@ -1,26 +1,5 @@
-<header inert>
-  <h1>
-    <svg viewBox="0 0 48 40" aria-hidden="true">
-      <path
-        d="M3 32 14 10 11 29 25 4 19 32 36 9 30 31 44 17"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="4"
-        stroke-linejoin="round"
-        stroke-linecap="round"
-      /></svg
-    >ClearSky Aurora
-  </h1>
-
-  <button id="locate" data-icon="target">
-    <span>Find a place</span>
-  </button>
-  <button id="alerts" class="primary" data-icon="bell" aria-label="Alerts. Alert me only when skies are clear">
-    Alerts
-  </button>
-</header>
-<main inert>
-  <div id="stage">
+<main>
+  <div id="stage" inert>
     <div id="map" role="region" aria-label="Aurora visibility map">
       <canvas id="land"></canvas><canvas id="air"></canvas>
       <div id="markers"></div>
@@ -31,21 +10,11 @@
       <button id="minus" aria-label="Zoom out" data-icon="minus"></button>
       <button id="reset" aria-label="Reset map" hidden data-icon="reset"></button>
     </div>
-    <div id="key"><span>Low aurora</span><span>High aurora</span><span>Cloud</span></div>
+    <div id="key">
+      <span>Low aurora</span><span>High aurora</span><span>Dark = clear <i></i> Cloudy</span>
+    </div>
   </div>
   <section id="panel">
-    <div id="overview">
-      <h2 id="outlook">Checking the sky</h2>
-      <button id="best">
-        <span>Clearest dark spell</span>
-        <span><strong id="bestName"></strong><span id="windowTime"></span></span>
-      </button>
-      <p id="summary"></p>
-      <div class="metrics">
-        <div>Kp <b id="kp">—</b><span id="activity"></span></div>
-        <div>UK peak aurora <b id="peak">—</b></div>
-      </div>
-    </div>
     <div id="details" hidden>
       <button id="back" data-icon="back" aria-label="Overview"><span>Overview</span></button>
       <h2 id="place"></h2>
@@ -59,12 +28,9 @@
         <button id="export" data-icon="download">Export 4K card</button>
       </div>
     </div>
-    <div id="updates">
-      <p id="archive" role="status" hidden></p>
-      <p id="status" role="status">Loading</p>
-    </div>
+    <!-- outlook -->
   </section>
-  <section id="timeline" aria-label="Viewing conditions">
+  <section inert id="timeline" aria-label="Viewing conditions">
     <div id="controls">
       <button id="play" aria-label="Play" data-icon="play"></button>
       <div class="tabs">
@@ -72,15 +38,17 @@
         <button id="replay" aria-pressed="false">72h replay</button>
       </div>
       <button id="target" data-icon="pin" aria-label="Selected place"></button>
-      <output id="stamp" for="hour"><span>Now</span><span>— UTC</span></output>
-      <div id="legend">
-        <span>Aurora <b id="aVal">—</b></span>
-        <span>Cloud <b id="cVal">—</b></span>
-        <span>Moon <b id="mVal">—</b></span>
+      <div class="readings">
+        <output id="stamp" for="hour"><span>Now</span><span>— UTC</span></output>
+        <div id="legend">
+          <span>Aurora <b id="aVal">—</b></span>
+          <span>Cloud <b id="cVal">—</b></span>
+          <span>Moon <b id="mVal">—</b></span>
+        </div>
       </div>
     </div>
     <div id="chartKey">
-      <p id="chartNote">Aurora shown at its latest reading, not forecast</p>
+      <p id="chartNote">Latest aurora reading for all hours</p>
       <span>Dark</span>
       <span>Clear and dark</span>
     </div>
@@ -94,7 +62,7 @@
     <div id="source">
       <span>Data from MET Norway (NLOD 2.0 / CC BY 4.0)</span> <span>NOAA SWPC (Public Domain)</span>
     </div>
-    <button id="about" data-icon="info" aria-label="Map information"><span>Map information</span></button>
+    <button id="about" inert data-icon="info" aria-label="Map information"><span>Map information</span></button>
   </footer>
 </main>
 <dialog id="modal" aria-labelledby="title">
@@ -159,7 +127,7 @@
   </div>
   <div id="options" hidden>
     <label><input type="checkbox" id="aurora" checked />Aurora visibility</label
-    ><label><input type="checkbox" id="clouds" checked />Cloud cover</label
+    ><label><input type="checkbox" id="clouds" checked />Cloud opacity</label
     ><label><input type="checkbox" id="labels" checked />Dark sky spots</label>
   </div>
   <div id="info" hidden>
@@ -181,7 +149,10 @@
     </dl>
     <p id="direction"></p>
     <p>Kp measures global magnetic activity from 0 to 9. A higher value can bring the aurora farther south.</p>
-    <p>Shades of mint show aurora activity after accounting for cloud and darkness. Clouds appear in slate blue.</p>
+    <p>
+      Shades of mint show aurora activity after accounting for cloud and darkness. Dark areas are clear. Lighter blue
+      means thicker cloud.
+    </p>
     <p>
       We multiply aurora probability by clear sky fraction and darkness. Moon illumination is shown separately. We
       estimate cloud cover between forecast sites. UK peak covers sampled UK locations.
@@ -196,7 +167,6 @@
       conditions. Saved pins stay in this browser.
     </p>
     <p>Coastlines and terrain by Natural Earth.</p>
-    <a href="/aurora-tonight-uk">Aurora outlook for the UK and nearby locations</a>
     <a href="mailto:support@clearsky-aurora.uk">support@clearsky-aurora.uk</a>
   </div>
   <p id="message" role="status"></p>

@@ -70,7 +70,8 @@ export default {
     if (path === "/api/bz")
       return Response.json(await solarWind(), { headers: { "Cache-Control": "public, max-age=60" } });
     if (path === "/health") return Response.json({ ok: true, service: "clearsky-aurora" });
-    const snapshot = async () => (await latest(env.SKY).catch(() => undefined)) ?? grid();
+    const published = () => latest(env.SKY).catch(() => undefined);
+    const snapshot = async () => (await published()) ?? grid();
     if (path === "/api/grid" || path === "/api/live" || path === "/api/demo") {
       const data = path === "/api/demo" ? await grid(true) : await snapshot();
       return Response.json(data, {
@@ -110,6 +111,6 @@ export default {
           "Cache-Control": "public, max-age=0, must-revalidate",
         },
       });
-    return publicPage(path, head, snapshot);
+    return publicPage(path, head, snapshot, published);
   },
 } satisfies ExportedHandler<Env>;

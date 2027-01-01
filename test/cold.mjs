@@ -36,7 +36,7 @@ async function sample(page, png, patch) {
   );
 }
 
-async function isolatedStats(page, id) {
+export async function isolatedStats(page, id) {
   // Exclude the page and other layers so a blank canvas cannot inherit opaque pixels.
   const png = await page.locator("#" + id).screenshot({
     omitBackground: true,

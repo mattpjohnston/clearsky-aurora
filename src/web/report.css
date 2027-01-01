@@ -2,12 +2,16 @@ body.report {
   display: block;
   padding-bottom: max(var(--wide), env(safe-area-inset-bottom));
 }
+.report header,
+.report main {
+  max-width: 72rem;
+  margin-inline: auto;
+}
 .report header {
-  gap: var(--lg);
   flex-wrap: wrap;
 }
-.report header strong {
-  margin-right: auto;
+.report .brand {
+  text-decoration: none;
   font-weight: var(--bold);
   color: var(--text);
 }
@@ -21,8 +25,6 @@ body.report {
   display: grid;
   grid-template-rows: auto;
   gap: var(--wide);
-  max-width: 72rem;
-  margin: auto;
   padding: var(--wide) var(--right) 0 var(--left);
 }
 .report h1 {
@@ -33,11 +35,26 @@ body.report {
   line-height: var(--leading);
 }
 .report .answer {
-  font-size: clamp(var(--decision), 4vw, 2.75rem);
+  font-size: clamp(1.875rem, 1.25rem + 2vw, 2.75rem);
   line-height: var(--tight);
   color: var(--text);
   font-weight: var(--bold);
   text-wrap: balance;
+}
+.report .answer span {
+  display: block;
+  margin-top: var(--sm);
+  font-size: var(--action);
+  font-weight: var(--normal);
+  line-height: var(--leading);
+  text-wrap: pretty;
+}
+.report .map-link {
+  display: inline-flex;
+  min-height: var(--target);
+  align-items: center;
+  gap: var(--sm);
+  margin-bottom: var(--lg);
 }
 .report section + section,
 .report p + section {
@@ -60,10 +77,6 @@ body.report {
   border-block: var(--hair) solid var(--line);
   grid-template-columns: repeat(2, 1fr);
 }
-.report dt {
-  text-align: right;
-  color: var(--subtle);
-}
 .report time,
 .report dd,
 .report tbody {
@@ -80,6 +93,7 @@ body.report {
   white-space: nowrap;
 }
 .report dd {
+  text-align: left;
   font-size: var(--heading);
   font-weight: var(--medium);
 }
@@ -133,6 +147,8 @@ body.report {
     grid-template-columns: 2fr 1fr;
   }
   .report nav {
+    grid-column: 2;
+    grid-row: 1 / 3;
     padding-left: var(--xl);
   }
   .report dl {
