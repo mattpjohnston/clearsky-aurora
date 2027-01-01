@@ -155,6 +155,7 @@ await test("scheduled ingestion archives quarter-hour snapshots, retains hourly 
     if (url.includes("ovation"))
       return Response.json({
         "Observation Time": time,
+        "Forecast Time": new Date(now + 46 * 60000).toISOString(),
         coordinates: Array.from({ length: 81 * 39 }, (_, i) => [
           ((i % 81) - 35 + 360) % 360,
           40 + Math.floor(i / 81),
@@ -199,6 +200,7 @@ await test("scheduled ingestion archives quarter-hour snapshots, retains hourly 
   assert.equal(count, 120);
   const data = await (await get("/api/live", { SKY })).json();
   assert.equal(data.mode, "live");
+  assert.equal(data.forecast, new Date(now + 46 * 60000).toISOString());
   assert.equal(data.places.length, 120);
   assert.equal(data.places[0].cloudLow.length, 49);
   assert.equal(data.places[0].cloudLow[25], 13);
@@ -220,6 +222,10 @@ await test("scheduled ingestion archives quarter-hour snapshots, retains hourly 
   const replay = { ...data, start: start + H, history: frames };
   assert.equal(read(replay, 57, -3, -1, true).aurora, 42);
   assert.throws(() => read(replay, 57, -3, -0.5, true), /No observation/);
+  // A deep link between scheduled snapshots can use the same live fallback as a local report.
+  const map = await (await get("/?spot=shetland")).text();
+  assert.match(map, /id="verdict"[^>]*>Aurora possible/);
+  assert.match(map, /id="aVal">42%/);
   outage = true;
   now += 30 * 60000;
   await run();
@@ -512,7 +518,7 @@ await test("social preview tags, 1200x630 PNG card and favicon", async () => {
   assert.equal(png.status, 200);
   assert.equal(png.headers.get("content-type"), "image/png");
   const bytes = new Uint8Array(await png.arrayBuffer());
-  assert.ok(bytes.length > 1000);
+  assert.ok(bytes.length > 1000 && bytes.length < 250_000, "Keep the 1200 × 630 preview below 250 KB");
   assert.deepEqual(Array.from(bytes.subarray(0, 8)), [137, 80, 78, 71, 13, 10, 26, 10]);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   assert.equal(view.getUint32(16), 1200);
@@ -722,6 +728,17 @@ await test("discovery publishes every report and only dates real observations", 
   assert.ok(index.length < 1200);
   for (const part of [base + hub, "/api/live", "/api/grid", "/api/bz", "NOAA SWPC", "MET Norway"])
     assert.ok(index.includes(part));
+  assert.match(index, /[Cc]heck .*mode.*live.*[Oo]nly .*demo.*simulated/s);
+  assert.doesNotMatch(index, /Demo data is simulated/);
+  for (const part of [
+    base + "/tonight/edinburgh",
+    "planetary_k_index_1m.json",
+    "SOLAR1",
+    "rtsw_wind_1m.json",
+    "ovation_aurora_latest.json",
+    "locationforecast/2.0/",
+  ])
+    assert.ok(index.includes(part), part);
   const xml = await (await report("/sitemap.xml")).text();
   assert.equal(xml.match(/<loc>/g).length, 27);
   for (const path of ["/", hub, ...locations])
@@ -751,12 +768,17 @@ await test("server pages expose real observations, links and structured data wit
       "twitter:image",
     ])
       assert.ok(html.includes('"' + tag + '" content="'));
-    const graph = JSON.parse(html.match(/<script type="application\/ld\+json">(.+?)<\/script>/)[1])["@graph"];
+    const graph = metadata(html);
     assert.deepEqual(
       graph.map((x) => x["@type"]),
       ["Organization", "WebSite", "WebPage", path === "/" ? "SoftwareApplication" : "Dataset", "BreadcrumbList"],
     );
     assert.equal(graph[2].url, base + path);
+    for (const attr of ["og:image:alt", "twitter:image:alt"]) {
+      const alt = html.split('"' + attr + '" content="')[1]?.split('"')[0];
+      assert.match(alt, /aurora over snowy hills.*Find tonight’s clear-sky aurora window/i);
+      assert.doesNotMatch(alt, /map of the UK/);
+    }
     assert.doesNotMatch(html, /FAQPage/);
     if (path === "/") continue;
     assert.doesNotMatch(html, /<script(?! type="application\/ld\+json")/);
@@ -767,7 +789,7 @@ await test("server pages expose real observations, links and structured data wit
       "<dd>2.7/9</dd>",
       "Moon illumination",
       "Astronomical darkness",
-      "Hourly outlook",
+      "Cloud and darkness outlook",
       "2026-12-28 21:58:00 UTC",
       "NOAA SWPC OVATION",
       "SOLAR1",
@@ -836,12 +858,17 @@ await test("reports redirect to their canonical path and missing pages offer a l
   for (const [path, target] of [
     ["/tonight/London/", "/tonight/london"],
     [hub + "/", hub],
+    ["/TONIGHT/ORKNEY", "/tonight/orkney"],
+    ["/Aurora-Tonight-UK/?ref=sky", hub + "?ref=sky"],
   ]) {
-    const response = await get(path);
-    assert.equal(response.status, 308);
-    assert.equal(new URL(response.headers.get("location"), origin).pathname, target);
+    for (const method of ["GET", "HEAD"]) {
+      const response = await report(path, method);
+      assert.equal(response.status, 301);
+      assert.equal(response.headers.get("location"), target);
+      assert.equal(await response.text(), "");
+    }
   }
-  for (const path of ["/tonight", "/tonight/missing", "/unknown"]) {
+  for (const path of ["/tonight", "/tonight/missing", "/unknown", "/TONIGHT/Missing/"]) {
     const response = await get(path);
     assert.equal(response.status, 404);
     assert.match(response.headers.get("content-type"), /text\/html/);
@@ -872,4 +899,138 @@ await test("a qualifying aurora chance wins even if a single-digit chance has le
   const result = outlook(data, data.places);
   assert.equal(result.label, "Aurora possible");
   assert.equal(result.pin, north);
+});
+
+function januarySky(t) {
+  t.mock.method(Date, "now", () => Date.UTC(2027, 0, 1, 16, 9));
+  const field = Array(3159).fill(0);
+  field[19 * 81 + 32] = 1;
+  field[20 * 81 + 34] = 1;
+  return {
+    field,
+    observed: "2027-01-01T16:03:00Z",
+    forecast: "2027-01-01T16:49:00Z",
+    kpObserved: Date.UTC(2027, 0, 1, 16, 7),
+    metUpdated: Date.UTC(2027, 0, 1, 13, 18, 48),
+    places: [
+      {
+        name: "London",
+        lat: 51.51,
+        lon: -0.13,
+        cloud: Array.from({ length: 49 }, (_, i) => (i === 7 ? 2 : 69)),
+        updated: Date.UTC(2027, 0, 1, 13, 18, 48),
+      },
+      { name: "Shetland", lat: 60.32, lon: -1.25, cloud: Array(49).fill(65), updated: Date.UTC(2027, 0, 1, 15, 28, 5) },
+    ],
+  };
+}
+function metadata(html) {
+  return JSON.parse(html.match(/<script type="application\/ld\+json">(.+?)<\/script>/)[1])["@graph"];
+}
+await test("the UK answer and sharing cards distinguish tied peaks from a clear place with zero chance", async (t) => {
+  const readings = januarySky(t);
+  for (const path of ["/", hub]) {
+    const html = await (await report(path, "GET", "live", readings)).text();
+    const description = html.match(/name="description" content="([^"]+)"/)[1];
+    assert.match(description, /Aurora unlikely.*UK peak.*1%.*Orkney and Shetland.*London.*0%.*23:00 GMT.*2%/);
+    for (const tag of ["og:description", "twitter:description"])
+      assert.ok(html.includes('"' + tag + '" content="' + description + '"'));
+    const graph = metadata(html);
+    assert.equal(graph[2].description, graph[3].description);
+    assert.match(graph[3].description, /Aurora unlikely.*Orkney and Shetland.*London.*0%/);
+    const answer = html
+      .split("<body")[1]
+      .split("<script")[0]
+      .replace(/<[^>]+>/g, " ");
+    assert.match(answer, /Aurora unlikely.*1%.*Orkney and Shetland.*London.*0%.*23:00 GMT.*2%/s);
+    assert.doesNotMatch(answer, /Aurora possible|Best chance tonight/);
+    if (path === hub) {
+      assert.equal(graph[3].spatialCoverage, "United Kingdom");
+      const local = graph[3].variableMeasured.find((v) => v.name === "Aurora probability");
+      assert.equal(local.value, 0);
+      assert.match(local.description, /London/);
+      assert.equal(graph[3].variableMeasured.find((v) => v.name === "UK peak aurora probability").value, 1);
+    }
+  }
+});
+
+await test("a local lead dates the aurora forecast and limits later visibility to unchanged activity", async (t) => {
+  const readings = januarySky(t);
+  const page = async () => (await report("/tonight/shetland", "GET", "live", readings)).text();
+  const html = await page();
+  const lead = html.match(/<p class="answer">(.+?)<\/p>/s)[1];
+  assert.match(lead, /Shetland.*1%.*valid for 1 Jan 16:49 GMT.*assumes unchanged aurora activity/s);
+  assert.match(html, /<h2>Cloud and darkness outlook<\/h2>.*unchanged aurora activity.*<table>/s);
+  assert.match(metadata(html)[3].description, /valid for 1 Jan 16:49 GMT.*assumes unchanged aurora activity/);
+  readings.forecast = null;
+  const legacy = await page();
+  assert.match(legacy, /forecast time is unavailable/i);
+  assert.doesNotMatch(legacy, /valid for 1 Jan 16:03 GMT|Invalid Date/);
+});
+
+await test("reports identify local and oldest MET inputs, observation times, validity and measured values", async (t) => {
+  const readings = januarySky(t);
+  for (const path of [hub, "/tonight/shetland", "/tonight/edinburgh"]) {
+    const html = await (await report(path, "GET", "live", readings)).text();
+    const sources = html.split("<h2>Sources</h2>")[1].replace(/<[^>]+>/g, "");
+    assert.match(sources, /OVATION observed 2027-01-01 16:03:00 UTC.*valid for 2027-01-01 16:49:00 UTC/s);
+    assert.match(sources, /Kp index observed 2027-01-01 16:07:00 UTC/);
+    assert.match(sources, /SOLAR1 observed 2027-01-01 15:59:30 UTC/);
+    assert.match(sources, /Oldest MET Norway grid input.*13:18:48 UTC/);
+    if (path.endsWith("shetland")) assert.match(sources, /Shetland updated .*15:28:05 UTC/);
+    if (path.endsWith("edinburgh")) assert.match(sources, /updates range from .*13:18:48 UTC to .*15:28:05 UTC/);
+    const graph = metadata(html);
+    const dataset = graph[3];
+    assert.equal(graph[2].dateModified, "2027-01-01T16:07:00.000Z");
+    assert.equal(dataset.dateModified, graph[2].dateModified);
+    assert.equal(dataset.isBasedOn.length, 4);
+    for (const part of ["ovation_aurora_latest", "planetary_k_index_1m", "rtsw_wind_1m", "locationforecast"])
+      assert.ok(dataset.isBasedOn.some((s) => s.url.includes(part)));
+    const aurora = dataset.isBasedOn.find((s) => s.url.includes("ovation"));
+    assert.equal(aurora.dateModified, "2027-01-01T16:03:00.000Z");
+    assert.equal(aurora.temporalCoverage, "2027-01-01T16:49:00.000Z");
+    const measures = Object.fromEntries(dataset.variableMeasured.map((m) => [m.name, m.value]));
+    assert.equal(measures["Kp index"], 2.7);
+    assert.equal(measures["Moon illumination"], 39);
+    if (path.endsWith("shetland")) {
+      assert.equal(measures["Aurora probability"], 1);
+      assert.equal(measures["Cloud opacity"], 65);
+      assert.equal(
+        dataset.isBasedOn.find((s) => s.url.includes("locationforecast")).dateModified,
+        "2027-01-01T15:28:05.000Z",
+      );
+    }
+  }
+});
+
+await test("home links every report and renders the requested pin and hour in the first response", async (t) => {
+  const readings = januarySky(t);
+  const page = async (query) => (await report("/" + query, "GET", "live", readings)).text();
+  const home = await page("");
+  for (const link of locations) assert.ok(home.includes('href="' + link + '"'), link);
+  assert.match(home, /Oldest inputs.*NOAA 9m ago.*MET Norway 3h ago/);
+  for (const [query, place, cloud] of [
+    ["?spot=Shetland", "Shetland", 65],
+    ["?spot=london&hour=7", "London", 2],
+    ["?spot=london&hour=1798844400000", "London", 2],
+  ]) {
+    const html = await page(query);
+    assert.ok(html.includes('rel="canonical" href="' + base + '/"'));
+    const details = html.match(/<div id="details">(.+?)<div id="overview"/s)[1];
+    assert.ok(details.includes(">" + place + "</h2>"));
+    assert.match(details, place === "Shetland" ? /Cloud all night/ : /Clear skies, no aurora expected/);
+    assert.ok(details.includes('href="/tonight/' + place.toLowerCase() + '"'));
+    assert.match(html, new RegExp('id="cVal">' + cloud + "%"));
+    assert.match(html, /id="mVal">\d+%/);
+    assert.ok(metadata(html)[3].description.includes(place));
+  }
+  assert.doesNotMatch(await page("?spot=invalid"), /\/tonight\/invalid/);
+});
+
+await test("terrain downloads separately from the map script", async () => {
+  const script = await (await get("/map.js")).arrayBuffer();
+  assert.ok(script.byteLength < 50_000, "Keep terrain out of the map module");
+  const terrain = await get("/relief.jpg");
+  assert.equal(terrain.headers.get("content-type"), "image/jpeg");
+  assert.deepEqual([...new Uint8Array(await terrain.arrayBuffer(), 0, 3)], [255, 216, 255]);
 });

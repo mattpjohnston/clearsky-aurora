@@ -14,51 +14,7 @@
       <span>Low aurora</span><span>High aurora</span><span>Dark = clear <i></i> Cloudy</span>
     </div>
   </div>
-  <section id="panel">
-    <div id="details" hidden>
-      <button id="back" data-icon="back" aria-label="Overview"><span>Overview</span></button>
-      <h2 id="place" tabindex="-1" aria-describedby="county verdict reason night"></h2>
-      <span id="county"></span>
-      <span id="coords"></span>
-      <strong id="verdict" aria-live="polite"></strong>
-      <p id="reason"></p>
-      <div id="cloudLayers" hidden></div>
-      <div id="night"></div>
-      <div class="actions">
-        <button id="save" data-icon="pin">Save pin</button>
-        <button id="export" data-icon="download">Export 4K card</button>
-      </div>
-    </div>
-    <!-- outlook -->
-  </section>
-  <section inert id="timeline" aria-label="Viewing conditions">
-    <div id="controls">
-      <button id="play" aria-label="Play" data-icon="play"></button>
-      <div class="tabs">
-        <button id="forecast" aria-pressed="true">48h outlook</button>
-        <button id="replay" aria-pressed="false">72h replay</button>
-      </div>
-      <button id="target" data-icon="pin" aria-label="Selected place"></button>
-      <div class="readings">
-        <output id="stamp" for="hour"><span>Now</span><span>—</span></output>
-        <div id="legend">
-          <span>Aurora <b id="aVal">—</b></span>
-          <span>Cloud <b id="cVal">—</b></span>
-          <span>Moon <b id="mVal">—</b></span>
-        </div>
-      </div>
-    </div>
-    <div id="chartKey">
-      <p id="chartNote">Latest aurora reading for all hours</p>
-      <span>Dark</span>
-      <span>Clear and dark</span>
-    </div>
-    <div id="plot">
-      <canvas id="graph" aria-hidden="true"></canvas>
-      <span id="thumb" aria-hidden="true" hidden></span>
-      <input id="hour" aria-label="Hour" aria-describedby="chartNote" type="range" min="0" max="48" value="0" />
-    </div>
-  </section>
+  <!-- outlook -->
   <footer>
     <div id="source">
       <span>Data from MET Norway (NLOD 2.0 / CC BY 4.0)</span> <span>NOAA SWPC (Public Domain)</span>
@@ -135,6 +91,7 @@
   </div>
   <div id="info" hidden>
     <p id="freshness"></p>
+    <p id="sourceTimes"></p>
     <p id="pinInfo"></p>
     <dl id="wind">
       <div>

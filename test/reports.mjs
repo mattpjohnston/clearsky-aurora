@@ -29,3 +29,16 @@ export function report(path, method = "GET", mode = "live", readings = {}) {
     },
   });
 }
+
+// Client recovery tests start with no published readings, then supply the grid via Playwright.
+export function withoutSnapshot(page, origin) {
+  return page.route(
+    (url) =>
+      url.origin === origin && url.pathname === "/" && (url.searchParams.has("spot") || url.searchParams.has("place")),
+    async (route) => {
+      const url = new URL(route.request().url());
+      const response = await report("/" + url.search, "GET", "demo");
+      await route.fulfill({ contentType: "text/html", body: await response.text() });
+    },
+  );
+}

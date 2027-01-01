@@ -1,4 +1,4 @@
-import { report, hub } from "./reports.mjs";
+import { report, hub, withoutSnapshot } from "./reports.mjs";
 import { polish, captureCard } from "./polish.mjs";
 import { cold, isolatedStats } from "./cold.mjs";
 import { createServer } from "vite";
@@ -24,16 +24,18 @@ async function checkReports(browser) {
       cloudLow: [80, 0, 0, 0, 27, 26, ...Array(43).fill(27)],
     },
   ];
-  const readings = { places, metUpdated: now - 6 * 3600000 };
+  const readings = { places, metUpdated: now - 6 * 3600000, forecast: "2026-12-28T21:46:00Z" };
+  const spot = "/?spot=london&hour=" + Date.UTC(2026, 11, 28, 23);
   const responses = new Map();
   mock.timers.enable({ apis: ["Date"], now });
   try {
-    for (const path of ["/", hub, "/tonight/london", "/tonight/edinburgh"])
+    for (const path of ["/", hub, "/tonight/london", "/tonight/edinburgh", spot, "/?spot=london"])
       responses.set(path, await (await report(path, "GET", "live", readings)).text());
   } finally {
     mock.timers.reset();
   }
-  const home = (route) => route.fulfill({ contentType: "text/html", body: responses.get("/") });
+  const home = (route) =>
+    route.fulfill({ contentType: "text/html", body: responses.get(route.request().url().slice(origin.length)) });
   // Read the Worker's raw HTML with no app.js to fill in missing readings or enable links.
   const html = await browser.newPage({ javaScriptEnabled: false });
   await html.route(origin + "/", home);
@@ -44,11 +46,20 @@ async function checkReports(browser) {
   const uk = html.getByRole("link", { name: "UK outlook" });
   assert.ok(await uk.isVisible(), "UK outlook must be visible without JavaScript");
   assert.equal(await uk.getAttribute("href"), hub);
+  await html.setViewportSize({ width: 390, height: 844 });
+  await html.locator("summary").click();
+  assert.equal(await html.getByRole("navigation", { name: "Local outlooks" }).getByRole("link").count(), 25);
+  await html.route(origin + spot, home);
+  await html.goto(origin + spot);
+  assert.ok(await html.getByRole("heading", { name: "London", exact: true }).isVisible());
+  assert.equal(await html.locator("#verdict").innerText(), "Aurora possible");
+  assert.match(await html.locator("#reason").innerText(), /23:00 GMT.*42% aurora.*14% cloud.*% moon/s);
+  assert.equal(await html.getByRole("link", { name: "Full report" }).getAttribute("href"), "/tonight/london");
   await html.close();
 
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
   await page.clock.setFixedTime(now);
-  await page.route(origin + "/?spot=london&hour=" + Date.UTC(2026, 11, 28, 23), home);
+  await page.route(origin + spot, home);
   await page.route(origin + "/?spot=london", home);
   await page.route("**/api/grid", (r) => r.abort());
   await page.route("**/api/bz", (r) => r.fulfill({ json: {} }));
@@ -64,7 +75,10 @@ async function checkReports(browser) {
     assert.deepEqual(clear, ["17%", "14%", "25%"]);
   }
   const answer = await page.locator(".answer").textContent();
-  assert.match(answer, /Aurora possible in London on 28 Dec 2026.*76%.*NOAA.*21:00 GMT/);
+  assert.match(
+    answer,
+    /Aurora possible in London on 28 Dec 2026.*76%.*NOAA.*valid for 28 Dec 21:46 GMT.*unchanged aurora activity/,
+  );
   assert.equal(await page.locator('meta[name="description"]').getAttribute("content"), answer);
   const viewingTime = await page
     .getByText(/Best chance tonight in London/)
@@ -84,6 +98,11 @@ async function checkReports(browser) {
     assert.equal(await page.locator("#cVal").textContent(), cloud);
     await slider.press("ArrowRight");
   }
+  await page.getByRole("button", { name: "Map information" }).click();
+  const times = await page.getByRole("dialog").innerText();
+  assert.match(times, /OVATION observed 2026-12-28 21:00 UTC.*forecast valid for 2026-12-28 21:46 UTC/);
+  assert.match(times, /SOLAR1 observed 2026-12-28 20:59 UTC.*Oldest MET Norway grid input 2026-12-28 15:00 UTC/);
+  await page.keyboard.press("Escape");
   assert.equal(await page.evaluate(() => document.documentElement.scrollHeight), 844);
   await page.goBack();
   await page.getByRole("link", { name: "Alerts" }).click();
@@ -97,11 +116,38 @@ async function checkReports(browser) {
   return responses;
 }
 
+async function checkFirstPaint(browser) {
+  const body = await (await report("/")).text();
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, reducedMotion: "reduce" });
+  await page.route(origin + "/", (r) => r.fulfill({ contentType: "text/html", body }));
+  await page.route("**/api/bz", (r) => r.fulfill({ json: {} }));
+  const terrain = Promise.withResolvers();
+  await page.route("**/relief.jpg", async (r) => {
+    await terrain.promise;
+    await r.continue();
+  });
+  await page.goto(origin, { waitUntil: "domcontentloaded" });
+  await page.locator("#markers button").first().waitFor();
+  const times = await page.evaluate(() => ({
+    paint: performance.getEntriesByName("first-contentful-paint")[0]?.startTime,
+    map: performance.getEntriesByName(location.origin + "/map.js")[0]?.startTime,
+  }));
+  assert.ok(times.paint > 0 && times.map >= times.paint, JSON.stringify(times));
+  const air = await isolatedStats(page, "air");
+  assert.ok(air.opaque > 0 && air.fraction > 0.5 && air.distinct > 20, JSON.stringify(air));
+  const relief = page.waitForResponse("**/relief.jpg");
+  terrain.resolve();
+  assert.ok((await relief).ok());
+  await page.close();
+  console.log("Answer painted before map load and cold #air drew without terrain");
+}
+
 const server = await createServer({ server: { port, strictPort: true } });
 await server.listen();
 const browser = await chromium.launch(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : {});
 try {
   const reports = await checkReports(browser);
+  await checkFirstPaint(browser);
   await polish(browser, origin);
   for (const [width, height] of [
     [390, 844],
@@ -110,6 +156,7 @@ try {
   ]) {
     const context = await browser.newContext({ viewport: { width, height } });
     const page = await context.newPage();
+    await withoutSnapshot(page, origin);
 
     const errors = [];
     page.on("pageerror", (e) => errors.push(e.message));
@@ -293,7 +340,7 @@ try {
     assert.equal(await page.locator("#status").textContent(), "Loading");
     const stage = await page.locator("#map").boundingBox();
     release();
-    await page.getByText("NOAA 4m ago · MET Norway 12m ago", { exact: true }).waitFor();
+    await page.getByText("Oldest inputs · NOAA 4m ago · MET Norway 12m ago", { exact: true }).waitFor();
     assert.equal(await page.locator("#kp").textContent(), "2.7/9");
     assert.equal(await page.locator("#activity").textContent(), "Quiet");
     assert.ok(await page.locator("#bz").isHidden());
@@ -354,7 +401,7 @@ try {
     assert.match(await page.locator("#cloudLayers").textContent(), /High 100%/);
     await fits();
     await button("48h outlook").click();
-    assert.equal(await page.locator("#status").textContent(), "NOAA 4m ago · MET Norway 12m ago");
+    assert.equal(await page.locator("#status").textContent(), "Oldest inputs · NOAA 4m ago · MET Norway 12m ago");
     data.metUpdated = now - 360 * 60000;
     await page.reload();
     await page

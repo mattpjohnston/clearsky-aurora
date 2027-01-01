@@ -4,12 +4,9 @@ const map = el("map"),
   land = el("land"),
   markers = el("markers");
 let air = el("air");
-const terrain = new Image();
-terrain.src = "RELIEF";
 const merc = (lat) => (Math.asinh(Math.tan((lat * Math.PI) / 180)) * 180) / Math.PI;
 const inverse = (y) => (Math.atan(Math.sinh((y * Math.PI) / 180)) * 180) / Math.PI;
 const clamp = (x, lo = 0, hi = 1) => Math.max(lo, Math.min(hi, x));
-const relief = terrain.decode().catch(() => {});
 const style = getComputedStyle(document.documentElement);
 function channels(name) {
   const hex = style.getPropertyValue(name).trim().slice(1);
@@ -18,6 +15,11 @@ function channels(name) {
 const cloudRGB = channels("--cloud"),
   auroraRGB = channels("--aurora");
 const rings = fetch("/coast.json").then((r) => r.json());
+// Decode once before drawing the terrain in strips. Coastlines and sky work without it.
+const relief = fetch("/relief.jpg", { priority: "low" })
+  .then((response) => response.blob())
+  .then((blob) => createImageBitmap(blob))
+  .catch(() => null);
 const noise = new Float32Array(256 * 256);
 let seed = 7832;
 for (let i = 0; i < noise.length; i++) {
@@ -331,8 +333,13 @@ export async function setup(select) {
       airPainted = 0;
       schedule();
     }),
-    relief,
   ]);
+  let terrain;
+  void relief.then((image) => {
+    if (!image) return;
+    terrain = image;
+    invalidate({ land: true });
+  });
   const x = (lon) => cx + lon * scale,
     y = (lat) => cy - merc(lat) * scale;
   const at = (a, b) => [inverse((cy - b) / scale), (a - cx) / scale];
@@ -376,7 +383,7 @@ export async function setup(select) {
     ctx.fill();
     ctx.save();
     ctx.clip();
-    if (terrain.naturalWidth) {
+    if (terrain) {
       ctx.globalAlpha = 0.55;
       ctx.globalCompositeOperation = "overlay";
       for (let j = 0; j < height; j += 2) {
