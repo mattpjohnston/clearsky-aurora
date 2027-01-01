@@ -111,10 +111,31 @@ export function verdict(row) {
   if (Math.round(row.aurora) === 0) return "Clear skies, no aurora expected";
   return possible(row.aurora) ? "Aurora possible" : "Aurora unlikely";
 }
-export const ukPlaces = locations.filter((place) => place.region === "UK");
+export function linkedPlace(params) {
+  const slug = (params.get("spot") ?? params.get("place"))?.toLowerCase();
+  return locations.find((p) => p.slug === slug);
+}
+
+export function linkedHour(params, start, remaining = 48) {
+  const hour = Number(params.get("hour") ?? "0");
+  const h = hour > 48 ? (hour - start) / H : hour;
+  return Number.isInteger(h) && h >= 0 && h <= remaining ? h : null;
+}
+
+const ukPlaces = locations.filter((place) => place.region === "UK");
 
 export function ukPeak(data) {
-  return Math.round(Math.max(...ukPlaces.map((place) => read(data, place.lat, place.lon, 0, false).aurora)));
+  const chances = ukPlaces.map((place) => Math.round(read(data, place.lat, place.lon, 0, false).aurora));
+  const peak = Math.max(...chances);
+  const names = ukPlaces
+    .filter((_, i) => chances[i] === peak)
+    .map((p) => p.name)
+    .sort();
+  const where =
+    names.length === ukPlaces.length
+      ? "across all " + names.length + " UK locations"
+      : "in " + new Intl.ListFormat("en-GB").format(names);
+  return { peak, where };
 }
 
 export function outlook(data, places, hours = 48, from = data.start, start = data.start) {
@@ -166,23 +187,34 @@ export function placeOutlook(data, pin, start = data.start) {
 export function ukOutlook(data, start = data.start) {
   const { hours, noon } = nightPeriod(start);
   const result = outlook(data, ukPlaces, hours, noon, start);
-  const peak = ukPeak(data);
+  const { peak, where } = ukPeak(data);
   let label = result.label;
   if (peak === 0) label = "No aurora expected in the UK";
+  else if (!possible(peak)) label = "Aurora unlikely in the UK";
   else if (result.clear) {
-    if (!possible(peak)) label = "Aurora unlikely in the UK";
-    else if (Math.round(result.clear.aurora) === 0) label = "No aurora expected under clear UK skies";
+    if (Math.round(result.clear.aurora) === 0) label = "No aurora expected under clear UK skies";
     else label += " in the UK";
   }
   const location = result.pin ?? ukPlaces[0];
-  const summary = result.clear
-    ? `${location.name} at ${stamp(result.clear.time)} has ${Math.round(result.clear.cloud)}% cloud opacity. The UK peak chance is ${peak}%.`
-    : `The peak aurora chance across UK locations is ${peak}%.`;
+  const valid = Date.parse(data.forecast);
+  const when = Number.isFinite(valid) ? " for " + stamp(valid) : "";
+  let summary = `UK peak ${peak}% ${where}${when}.`;
+  if (result.clear) {
+    const { aurora, cloud, time: hour } = result.clear;
+    const chance = Math.round(aurora);
+    const local = chance === peak ? "" : ` (${chance}% aurora)`;
+    summary += ` ${result.title} in ${location.name}${local} at ${stamp(hour)} with ${Math.round(cloud)}% cloud.`;
+  } else if (!possible(peak)) summary += " " + result.label + ".";
   return { ...result, label, peak, summary, location, night: darkWindow(location, noon) };
 }
 
 export function activity(kp) {
   return kp >= 5 ? "Storm" : kp >= 4 ? "Active" : kp >= 3 ? "Unsettled" : "Quiet";
+}
+export function cloudUpdates(data, pin) {
+  const local = data.places.find((p) => p.lat === pin.lat && p.lon === pin.lon)?.updated;
+  const times = data.places.map((p) => p.updated).filter(Number.isFinite);
+  return { local, newest: times.length ? Math.max(...times) : undefined };
 }
 export function freshness(data, now, windTime = Infinity) {
   const solar = Math.min(Date.parse(data.observed), data.kpObserved ?? NaN, windTime);
@@ -200,9 +232,9 @@ export function freshness(data, now, windTime = Infinity) {
     return (minutes < 60 ? minutes + "m" : Math.round(minutes / 60) + "h") + " ago";
   };
   const late = feeds.some((feed) => feed.age >= feed.limit);
-  const label = feeds
-    .map(({ name, age, limit }) => (age >= limit ? "Stale " : "") + name + " " + ageText(age))
-    .join(" · ");
+  const label =
+    "Oldest inputs · " +
+    feeds.map(({ name, age, limit }) => (age >= limit ? "Stale " : "") + name + " " + ageText(age)).join(" · ");
   if (!late && data.mode === "stale") return { stale: true, label: "Stale data · " + label };
   return { stale: late, label };
 }

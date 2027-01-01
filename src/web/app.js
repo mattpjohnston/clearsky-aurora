@@ -5,6 +5,9 @@ import {
   freshness,
   read,
   H,
+  linkedPlace,
+  linkedHour,
+  cloudUpdates,
   placeOutlook,
   date,
   time,
@@ -14,6 +17,8 @@ import {
   verdict,
 } from "./sky.js";
 import { locations } from "./locations.js";
+const absolute = (t) =>
+  Number.isFinite(t) ? new Date(t).toISOString().slice(0, 16).replace("T", " ") + " UTC" : "time unknown";
 const el = (id) => document.getElementById(id);
 const paths = {
   target: "M12 2v3m0 14v3M2 12h3m14 0h3M20 12a8 8 0 1 1-16 0 8 8 0 1 1 16 0M14 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0",
@@ -124,10 +129,11 @@ function showStatus() {
     set("speed", "—");
     set("density", "—");
   }
+  const solar = plasma ? wind : data;
   const { label: update, stale } = freshness(
     data,
     now,
-    Math.min(hasBz ? bzTime : Infinity, plasma ? wind.windObserved : Infinity),
+    Math.min(hasBz ? bzTime : Infinity, solar.windObserved ?? Infinity),
   );
   const label = frame
     ? "Recorded " + stamp(frame.start)
@@ -140,12 +146,26 @@ function showStatus() {
   el("status").hidden = !!frame;
   el("status").classList.toggle("exception", demo || (!frame && !!stale));
   set("freshness", demo ? "These readings are simulated." : label + ".");
+  const cloud = cloudUpdates(data, state.pin);
+  const valid = Date.parse(data.forecast);
+  const dates = [
+    "OVATION observed " + absolute(Date.parse(data.observed)),
+    Number.isFinite(valid) ? "forecast valid for " + absolute(valid) : "forecast time unavailable",
+    "Kp observed " + absolute(data.kpObserved),
+    solar.windObserved != null && (solar.source || "Solar wind") + " observed " + absolute(solar.windObserved),
+    hasBz && "Bz observed " + absolute(bzTime),
+    "Oldest MET Norway grid input " + absolute(data.metUpdated),
+    cloud.local != null
+      ? state.pin.name + " updated " + absolute(cloud.local)
+      : cloud.newest != null && "Latest grid input " + absolute(cloud.newest),
+  ];
+  set("sourceTimes", demo ? "" : dates.filter(Boolean).join(". ") + ".");
 }
 function measurements(data) {
   const kp = Number(data.kp.toFixed(1));
   set("kp", kp + "/9");
   set("activity", activity(kp));
-  const peak = ukPeak(data);
+  const { peak } = state.replay ? ukPeak(data) : best;
   set("peak", peak + "%");
   el("peak").classList.toggle("positive", peak > 0);
 }
@@ -173,9 +193,17 @@ function overview(row) {
   el("source").hidden = demo;
   if (!demo) measurements(frame ?? state.data);
 }
+function namedPlace({ lat, lon, name }) {
+  return locations.find((place) => place.lat === lat && place.lon === lon && place.name === name);
+}
 function updateDetails() {
   const { pin } = state;
   set("place", pin.name);
+  const local = namedPlace(pin);
+  const report = el("localReport");
+  report.hidden = !local || state.replay;
+  if (local) report.href = "/tonight/" + local.slug;
+  else report.removeAttribute("href");
   set("county", pin.county ?? "");
   set("coords", coord(pin));
   set(
@@ -427,7 +455,7 @@ function writeView(entry) {
   const url = new URL("/", location.origin);
   if (!el("details").hidden) {
     const { lat, lon, name, county } = state.pin;
-    const spot = locations.find((place) => place.lat === lat && place.lon === lon && place.name === name);
+    const spot = namedPlace(state.pin);
     if (spot) url.searchParams.set("spot", spot.slug);
     // A postcode or GPS fix belongs in the fragment so it never reaches the server.
     else url.hash = new URLSearchParams(county ? { lat, lon, name, county } : { lat, lon, name });
@@ -451,7 +479,7 @@ function select(pin, focus = false, push = true) {
   el("details").hidden = false;
   update(focus || innerWidth < 840);
   writeView(push ? { fromOverview } : null);
-  el("place").focus({ preventScroll: true });
+  if (push || fromOverview) el("place").focus({ preventScroll: true });
   if (push && el("verdict").getBoundingClientRect().bottom > innerHeight)
     el("details").scrollIntoView({ block: "nearest" });
 }
@@ -765,9 +793,7 @@ el("export").onclick = () => {
   const data = frame ?? state.data;
   const demo = data.mode === "demo";
   const now = Date.now();
-  const absolute = (t) =>
-    Number.isFinite(t) ? new Date(t).toISOString().slice(0, 16).replace("T", " ") + " UTC" : "time unknown";
-  const status = freshness(data, now);
+  const status = freshness(data, now, data.windObserved ?? Infinity);
   const warning = !frame && status.stale;
   ctx.fillStyle = tokenColor("primary");
   ctx.font = "96px Instrument Sans";
@@ -811,13 +837,20 @@ el("export").onclick = () => {
     ctx.fillStyle = tokenColor("warning");
     ctx.fillText("SIMULATED   /   Example readings only. Don’t use this card to plan a trip.", 200, 1900);
   } else {
-    const note = frame ? "Archive" : "One aurora reading for all hours";
+    const valid = Date.parse(data.forecast);
+    const note = frame ? "Archive" : "Assumes unchanged aurora activity";
+    const cloud = cloudUpdates(data, state.pin);
+    const met =
+      cloud.local == null
+        ? "Oldest MET Norway grid input " + absolute(data.metUpdated)
+        : "MET Norway local update " + absolute(cloud.local);
     ctx.fillText(
       note +
-        "    /    NOAA " +
+        "    /    NOAA observed " +
         absolute(Date.parse(data.observed)) +
-        "    /    MET Norway " +
-        absolute(data.metUpdated),
+        (Number.isFinite(valid) ? "    /    Valid for " + absolute(valid) : "    /    Forecast time unavailable") +
+        "    /    " +
+        met,
       200,
       1900,
       3440,
@@ -933,7 +966,7 @@ function restoreView() {
   const lon = Number(point.get("lon")?.trim() || NaN);
   const pin =
     slug != null
-      ? locations.find((p) => p.slug === slug.toLowerCase())
+      ? linkedPlace(params)
       : inForecastArea(lat, lon)
         ? {
             lat,
@@ -942,22 +975,20 @@ function restoreView() {
             county: point.get("county")?.slice(0, 80),
           }
         : null;
-  const hour = Number(params.get("hour") ?? "0");
-  const h = hour > 48 ? (hour - start()) / H : hour;
-  const valid = Number.isInteger(h) && h >= 0 && h <= 48 - state.offset;
-  state.h = valid ? h : 0;
+  const h = linkedHour(params, start(), 48 - state.offset);
+  state.h = h ?? 0;
   if (pin) select(pin, true, false);
   else if (!el("details").hidden) overviewView();
   else {
     update();
-    if (valid && h && !slug) writeView();
+    if (h && !slug) writeView();
   }
   if (!pin && (slug != null || point.has("lat") || point.has("lon"))) {
     el("locate").click();
     el("code").value = slug ?? "";
     searchMessage("We don’t know that place. Try a town, UK postcode or coordinates.", true);
     el("code").focus();
-  } else if (!valid) {
+  } else if (h == null) {
     open("Hour unavailable");
     set("message", "That hour is outside this outlook. The map shows the current hour.");
   } else if (alerts) {
@@ -989,6 +1020,8 @@ function updateForecast(data) {
   if (el("details").hidden) state.pin = best.location;
   if (!state.replay) state.h = selected ? Math.max(0, Math.min(48 - state.offset, (selected - start()) / H)) : 0;
   if (first) {
+    // Let the answer paint before fetching and initialising the interactive map.
+    requestAnimationFrame(() => requestAnimationFrame(loadMap));
     for (const node of document.querySelectorAll("[inert]")) if (node.id !== "stage" || render) node.inert = false;
     if (location.pathname === "/") return restoreView();
   }
@@ -1105,23 +1138,19 @@ function checkoutReturn() {
 checkoutReturn();
 const snapshot = el("snapshot");
 void refresh(snapshot && JSON.parse(snapshot.textContent));
-import("./map.js")
-  .then(({ setup }) =>
-    setup((pin) => {
+async function loadMap() {
+  try {
+    const { setup } = await import("./map.js");
+    render = await setup((pin) => {
       if (!state.replay && pin.lat === best?.pin?.lat && pin.lon === best.pin.lon) chooseSpell();
       else select(pin);
-    }),
-  )
-  .then((draw) => {
-    render = draw;
-    if (state.data) {
-      el("stage").inert = false;
-      scrub(!el("details").hidden);
-    }
-  })
-  .catch(() => {
+    });
+    el("stage").inert = false;
+    scrub(!el("details").hidden);
+  } catch {
     el("loadError").hidden = false;
-  });
+  }
+}
 setInterval(refresh, 300000);
 function updateClock() {
   if (!state.data) return;

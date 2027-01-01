@@ -13,11 +13,17 @@ import {
   time,
   stamp,
   read,
-  ukPlaces,
+  cloudUpdates,
+  linkedPlace,
+  linkedHour,
   ukOutlook,
 } from "./web/sky.js";
 import mapBody from "./web/index.html?raw";
+import css from "./web/style.css?raw";
+import monoLicense from "./web/paper-mono-LICENSE.txt?raw";
+import sansLicense from "./web/instrument-sans-LICENSE.txt?raw";
 
+export const stylesheet = css + "\n/* " + monoLicense + "\n" + sansLicense + " */";
 const origin = "https://clearsky-aurora.matthewjohnston89.workers.dev";
 const hub = "/aurora-tonight-uk";
 const brand = "ClearSky Aurora";
@@ -38,17 +44,23 @@ const crawlers = [
 const robots =
   crawlers.map((bot) => "User-agent: " + bot + "\nAllow: /\n").join("\n") + "\nSitemap: " + origin + "/sitemap.xml\n";
 const ovation = "https://services.swpc.noaa.gov/json/ovation_aurora_latest.json";
+const kpFeed = "https://services.swpc.noaa.gov/json/planetary_k_index_1m.json";
+const windFeed = "https://services.swpc.noaa.gov/json/rtsw/rtsw_wind_1m.json";
+const imageAlt = "Green aurora over snowy hills. Find tonight’s clear-sky aurora window.";
 const met = "https://api.met.no/weatherapi/locationforecast/2.0/documentation";
 const index = `# ClearSky Aurora
-> Compare aurora probability, cloud and darkness. Check mode before using readings. Demo data is simulated.
+> Compare aurora probability, cloud and darkness. Check the mode field in /api/live or /api/grid. In live mode the readings come from NOAA and MET Norway. Only demo mode uses simulated readings.
 
 - [Live map](${origin}/)
 - [UK outlook and local reports](${origin}${hub})
+- [Edinburgh report](${origin}/tonight/edinburgh)
 - [Public pages](${origin}/sitemap.xml)
 - [Latest readings](${origin}/api/live)
-- [Aurora and hourly cloud grid](${origin}/api/grid)
-- [Solar wind](${origin}/api/bz)
+- [Aurora and cloud grid](${origin}/api/grid)
+- [Magnetic field and solar wind](${origin}/api/bz)
 - [NOAA SWPC OVATION](${ovation})
+- [NOAA Kp index](${kpFeed})
+- [NOAA SOLAR1 solar wind](${windFeed})
 - [MET Norway Locationforecast](${met})
 `;
 
@@ -56,11 +68,13 @@ function Layout({
   path,
   title,
   description,
+  dataset,
   children,
 }: {
   path: string | null;
   title: string;
   description: string;
+  dataset?: NonNullable<ReturnType<typeof report>>["dataset"] | undefined;
   children: Child;
 }) {
   const url = origin + (path ?? "");
@@ -85,11 +99,19 @@ function Layout({
         name: title,
         url,
         description,
+        dateModified: dataset?.dateModified,
         isPartOf: { "@id": origin + "/#site" },
         breadcrumb: { "@id": url + "#trail" },
         mainEntity: { "@id": url + "#content" },
       },
-      { "@type": map ? "SoftwareApplication" : "Dataset", "@id": url + "#content", name: title, url, description },
+      {
+        "@type": map ? "SoftwareApplication" : "Dataset",
+        "@id": url + "#content",
+        name: title,
+        url,
+        description,
+        ...dataset,
+      },
       {
         "@type": "BreadcrumbList",
         "@id": url + "#trail",
@@ -113,25 +135,22 @@ function Layout({
         <meta property="og:image:width" content="1200" />
         <meta property="og:image:height" content="630" />
         <meta property="og:image:type" content="image/png" />
-        <meta property="og:image:alt" content="ClearSky Aurora map of the UK and northern Europe" />
+        <meta property="og:image:alt" content={imageAlt} />
         <meta name="twitter:card" content="summary_large_image" />
         <meta name="twitter:title" content={title} />
         <meta name="twitter:description" content={description} />
         <meta name="twitter:image" content={image} />
-        <meta name="twitter:image:alt" content="ClearSky Aurora map of the UK and northern Europe" />
+        <meta name="twitter:image:alt" content={imageAlt} />
         <meta name="theme-color" content="#101215" />
         <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
         <link rel="icon" href="/favicon.ico" sizes="any" />
         {["instrument-sans", "paper-mono"].map((face) => (
           <link rel="preload" as="font" type="font/woff2" href={"/fonts/" + face + ".woff2"} crossorigin="anonymous" />
         ))}
-        <link rel="stylesheet" href="/style.css" />
+        {map ? <style>{raw(stylesheet)}</style> : <link rel="stylesheet" href="/style.css" />}
         {path && <script type="application/ld+json">{raw(JSON.stringify(graph).replaceAll("<", "\\u003c"))}</script>}
         {map ? (
-          <>
-            <script type="module" src="/app.js"></script>
-            <link rel="modulepreload" href="/map.js" />
-          </>
+          <script type="module" src="/app.js" fetchpriority="low"></script>
         ) : (
           <link rel="stylesheet" href="/report.css" />
         )}
@@ -158,12 +177,23 @@ function Brand() {
   );
 }
 const [beforeOutlook, afterOutlook] = mapBody.split("<!-- outlook -->");
-function home(data?: Snapshot) {
+function home(data: Snapshot | undefined, place: Location | undefined, params: URLSearchParams) {
   const best = data && ukOutlook(data);
-  const status = data && freshness(data, Date.now());
+  const pin = place ?? best?.location;
+  const hour = linkedHour(params, data?.start ?? Math.floor(Date.now() / H) * H) ?? 0;
+  const row = data && pin && read(data, pin.lat, pin.lon, hour, false);
+  const local = data && place && placeOutlook(data, place);
+  const status = data && freshness(data, Date.now(), data.windObserved ?? Infinity);
   const kp = data && Number(data.kp.toFixed(1));
-  const description =
+  const summary =
     best?.summary ?? "Compare aurora probability, cloud opacity and darkness across the UK and northern Europe.";
+  const description = place
+    ? local && row
+      ? `${place.name}. ${local.label}. ${pct(row.aurora)} aurora. At ${stamp(row.time)}, cloud opacity is ${pct(row.cloud)} and moon illumination is ${pct(row.moon)}.`
+      : `${place.name}. Live readings are unavailable. Open the local report for updates.`
+    : best
+      ? best.label + ". " + summary
+      : summary;
   return html`<!doctype html>${(
       <Layout path="/" title={"UK aurora map and tonight’s sky conditions | " + brand} description={description}>
         <header>
@@ -184,49 +214,152 @@ function home(data?: Snapshot) {
           </button>
         </header>
         {raw(beforeOutlook)}
-        <div id="overview">
-          <h2 id="outlook">{best?.label ?? "Tonight’s UK aurora map"}</h2>
-          <p id="summary">{description}</p>
-          <button id="best" inert hidden={!best?.clear}>
-            <span id="bestTitle">{best?.title}</span>
-            <span>
-              <strong id="bestName">{best?.pin?.name}</strong>
-              <span id="windowTime">{best?.clear && stamp(best.clear.time)}</span>
-            </span>
-          </button>
-          <div class="metrics">
-            <div>
-              Kp <b id="kp">{kp == null ? "—" : kp + "/9"}</b>
-              <span id="activity">{kp != null && activity(kp)}</span>
+        <section id="panel">
+          <div id="details" hidden={!place}>
+            <button inert id="back" data-icon="back" aria-label="Overview">
+              <span>Overview</span>
+            </button>
+            <h2 id="place" tabindex={-1} aria-describedby="county verdict reason night">
+              {place?.name}
+            </h2>
+            <span id="county"></span>
+            <span id="coords"></span>
+            <strong id="verdict" aria-live="polite">
+              {local?.label}
+            </strong>
+            <p id="reason">
+              {row && (
+                <>
+                  <span>
+                    {row.dark < 1 && "Not fully dark at "}
+                    {time(row.time)}
+                  </span>
+                  <span>{pct(row.aurora)} aurora</span>
+                  <span>{pct(row.cloud)} cloud</span>
+                  <span>{pct(row.moon)} moon</span>
+                </>
+              )}
+            </p>
+            <div id="cloudLayers" hidden></div>
+            <div id="night">
+              {local && (
+                <>
+                  <span>Full darkness tonight</span>
+                  <span>{local.night?.map(time).join(" to ") ?? "None"}</span>
+                </>
+              )}
             </div>
-            <div>
-              UK peak aurora{" "}
-              <b id="peak" class={best?.peak ? "positive" : ""}>
-                {best ? pct(best.peak) : "—"}
-              </b>
+            <div class="actions">
+              <a id="localReport" href={place && "/tonight/" + place.slug} hidden={!place}>
+                Full report
+              </a>
+              <button inert id="save" data-icon="pin">
+                Save pin
+              </button>
+              <button inert id="export" data-icon="download">
+                Export 4K card
+              </button>
             </div>
           </div>
-        </div>
-        <div id="updates">
-          <p id="archive" role="status" hidden></p>
-          {!status && <noscript>Live readings are unavailable. Check the UK outlook for updates.</noscript>}
-          <p id="status" role="status" class={status?.stale ? "exception" : ""}>
-            {status?.label ?? "Loading"}
+          <div id="overview" hidden={!!place}>
+            <h2 id="outlook">{best?.label ?? "Tonight’s UK aurora map"}</h2>
+            <p id="summary">{summary}</p>
+            <button id="best" inert hidden={!best?.clear}>
+              <span id="bestTitle">{best?.title}</span>
+              <span>
+                <strong id="bestName">{best?.pin?.name}</strong>
+                <span id="windowTime">{best?.clear && stamp(best.clear.time)}</span>
+              </span>
+            </button>
+            <div class="metrics">
+              <div>
+                Kp <b id="kp">{kp == null ? "—" : kp + "/9"}</b>
+                <span id="activity">{kp != null && activity(kp)}</span>
+              </div>
+              <div>
+                UK peak aurora{" "}
+                <b id="peak" class={best?.peak ? "positive" : ""}>
+                  {best ? pct(best.peak) : "—"}
+                </b>
+              </div>
+            </div>
+          </div>
+          <div id="updates">
+            <p id="archive" role="status" hidden></p>
+            {!status && <noscript>Live readings are unavailable. Check the UK outlook for updates.</noscript>}
+            <p id="status" role="status" class={status?.stale ? "exception" : ""}>
+              {status?.label ?? "Loading"}
+            </p>
+            <button id="retryGrid" hidden>
+              Try again
+            </button>
+            <a href={hub}>UK outlook</a>
+            <details id="directory">
+              <summary>Places</summary>
+              <Links place={undefined} />
+            </details>
+          </div>
+          <p id="loadError" role="alert" hidden>
+            Map unavailable. <a href="">Reload the map</a>
           </p>
-          <button id="retryGrid" hidden>
-            Try again
-          </button>
-          <a href={hub}>UK outlook</a>
-        </div>
-        <p id="loadError" role="alert" hidden>
-          Map unavailable. <a href="">Reload the map</a>
-        </p>
-        <script>
-          {raw(`document.querySelector('script[src="/app.js"]').addEventListener('error', () => {
+          <script>
+            {raw(`document.querySelector('script[src="/app.js"]').addEventListener('error', () => {
           document.getElementById('loadError').hidden = false;
           document.getElementById('status').hidden = true;
         });`)}
-        </script>
+          </script>
+        </section>
+        <section inert id="timeline" aria-label="Viewing conditions">
+          <div id="controls">
+            <button id="play" aria-label="Play" data-icon="play"></button>
+            <div class="tabs">
+              <button id="forecast" aria-pressed="true">
+                48h outlook
+              </button>
+              <button id="replay" aria-pressed="false">
+                72h replay
+              </button>
+            </div>
+            <button id="target" data-icon="pin" aria-label="Selected place">
+              {pin?.name}
+            </button>
+            <div class="readings">
+              <output id="stamp" for="hour">
+                <span>{hour && row ? date(row.time) : "Now"}</span>
+                <span>{row ? time(row.time) : "—"}</span>
+              </output>
+              <div id="legend">
+                <span>
+                  Aurora <b id="aVal">{row ? pct(row.aurora) : "—"}</b>
+                </span>
+                <span>
+                  Cloud <b id="cVal">{row ? pct(row.cloud) : "—"}</b>
+                </span>
+                <span>
+                  Moon <b id="mVal">{row ? pct(row.moon) : "—"}</b>
+                </span>
+              </div>
+            </div>
+          </div>
+          <div id="chartKey">
+            <p id="chartNote">Assumes steady aurora activity</p>
+            <span>Dark</span>
+            <span>Clear and dark</span>
+          </div>
+          <div id="plot">
+            <canvas id="graph" aria-hidden="true"></canvas>
+            <span id="thumb" aria-hidden="true" hidden></span>
+            <input
+              id="hour"
+              aria-label="Hour"
+              aria-describedby="chartNote"
+              type="range"
+              min="0"
+              max="48"
+              value={hour}
+            />
+          </div>
+        </section>
         {raw(afterOutlook)}
         {data && (
           <script id="snapshot" type="application/json">
@@ -266,8 +399,66 @@ function sourceStamp(t: number | null | undefined) {
   if (t == null || !Number.isFinite(t)) return "Time unavailable";
   return <time datetime={iso(t)}>{iso(t).slice(0, 19).replace("T", " ")} UTC</time>;
 }
-function observed(data: Snapshot) {
-  return data.observed ? Date.parse(data.observed) : NaN;
+function modified(data: Snapshot) {
+  const updates = [
+    Date.parse(data.observed ?? ""),
+    data.kpObserved,
+    data.windObserved,
+    data.metUpdated,
+    ...data.places.map((p) => p.updated),
+  ];
+  const newest = Math.max(...updates.filter((t): t is number => t != null && Number.isFinite(t)));
+  return data.mode === "live" && newest > 0 ? iso(newest) : undefined;
+}
+function sources(data: Snapshot, pin: Location) {
+  const { local, newest } = cloudUpdates(data, pin);
+  const valid = Date.parse(data.forecast ?? "");
+  const inputs = [
+    { name: "NOAA SWPC OVATION", url: ovation, updated: Date.parse(data.observed ?? ""), valid },
+    { name: "NOAA Kp index", url: kpFeed, updated: data.kpObserved },
+    ...(data.windObserved == null
+      ? []
+      : [{ name: ("NOAA solar wind " + (data.source ?? "")).trim(), url: windFeed, updated: data.windObserved }]),
+    { name: "MET Norway Locationforecast 2.0", url: met, updated: local ?? newest },
+  ];
+  return {
+    valid,
+    isBasedOn: inputs.map(({ name, url, updated, valid }) => ({
+      "@type": "Dataset",
+      name,
+      url,
+      dateModified: updated != null && Number.isFinite(updated) ? iso(updated) : undefined,
+      temporalCoverage: valid != null && Number.isFinite(valid) ? iso(valid) : undefined,
+    })),
+    body: (
+      <section>
+        <h2>Sources</h2>
+        {inputs.map(({ name, url, updated }) => (
+          <p>
+            <a href={url}>{name}</a>{" "}
+            {url !== met ? (
+              <>observed {sourceStamp(updated)}</>
+            ) : local != null ? (
+              <>
+                for {pin.name} updated {sourceStamp(local)}
+              </>
+            ) : newest != null && data.metUpdated != null && newest !== data.metUpdated ? (
+              <>
+                updates range from {sourceStamp(data.metUpdated)} to {sourceStamp(newest)}
+              </>
+            ) : newest != null ? (
+              <>updated {sourceStamp(newest)}</>
+            ) : (
+              <>has no local update time</>
+            )}
+            {url === ovation && Number.isFinite(valid) && <>. Forecast valid for {sourceStamp(valid)}</>}
+          </p>
+        ))}
+        <p>Oldest MET Norway grid input was updated {sourceStamp(data.metUpdated)}.</p>
+        <p>Data from MET Norway (NLOD 2.0 / CC BY 4.0) and NOAA SWPC (Public Domain).</p>
+      </section>
+    ),
+  };
 }
 const pct = (x: number) => Math.round(x) + "%";
 function report(data: Snapshot, place: Location | undefined, name: string | undefined) {
@@ -282,14 +473,30 @@ function report(data: Snapshot, place: Location | undefined, name: string | unde
   );
   const dark = result.night;
   const status = freshness(data, Date.now(), data.windObserved ?? Infinity);
-  const source = observed(data);
-  const sourceTime = Number.isFinite(source)
-    ? (date(source) !== date(start) ? date(source) + " " : "") + time(source)
-    : "an unknown time";
-  const answer = result.label;
-  const detail = name
-    ? ` ${place?.slug === "isle-of-skye" ? "on" : "in"} ${name} on ${date(start)} ${new Date(start).getUTCFullYear()}, with ${pct(now.cloud)} cloud opacity at ${time(start)} and an aurora chance of ${pct(now.aurora)} in NOAA’s reading at ${sourceTime}.`
-    : ` on ${date(start)}, with ${pct(now.cloud)} cloud opacity over ${pin.name} at ${time(start)}.`;
+  const feeds = sources(data, pin);
+  const answer = result.summary ? result.label + "." : result.label;
+  const validity = Number.isFinite(feeds.valid)
+    ? "valid for " + stamp(feeds.valid)
+    : "from the latest reading. The forecast time is unavailable";
+  const detail =
+    result.summary != null
+      ? " " + result.summary
+      : ` ${place?.slug === "isle-of-skye" ? "on" : "in"} ${name} on ${date(start)} ${new Date(start).getUTCFullYear()}. Cloud opacity is ${pct(now.cloud)} at ${time(start)}. NOAA’s ${pct(now.aurora)} aurora forecast is ${validity}. The cloud and darkness outlook assumes unchanged aurora activity.`;
+  const measurements = [
+    { name: "Aurora probability", value: Math.round(now.aurora), unitText: "%", description: pin.name },
+    { name: "Cloud opacity", value: Math.round(now.cloud), unitText: "%", description: pin.name },
+    { name: "Kp index", value: Number(data.kp.toFixed(1)), unitText: "/9", description: "Global" },
+    { name: "Moon illumination", value: Math.round(now.moon), unitText: "%", description: pin.name },
+  ];
+  const dataset = {
+    dateModified: modified(data),
+    isBasedOn: feeds.isBasedOn,
+    spatialCoverage: place ? pin.name : "United Kingdom",
+    variableMeasured: [
+      ...measurements,
+      ...(result.peak == null ? [] : [{ name: "UK peak aurora probability", value: result.peak, unitText: "%" }]),
+    ].map((m) => ({ "@type": "PropertyValue", ...m })),
+  };
 
   const body = (
     <>
@@ -298,36 +505,29 @@ function report(data: Snapshot, place: Location | undefined, name: string | unde
         <span>{detail}</span>
       </p>
       <p class={status.stale ? "late" : ""}>{status.label}</p>
-      {result.clear && (
+      {place && result.clear && (
         <p>
           {result.title} in {name ?? pin.name} at{" "}
           <time datetime={iso(result.clear.time)}>{stamp(result.clear.time)}</time> with {pct(result.clear.cloud)} cloud
           opacity.
         </p>
       )}
-      {result.peak != null && (
-        <p>
-          Peak aurora probability across {ukPlaces.length} UK locations is {pct(result.peak)}. The readings below are
-          for {pin.name}.
-        </p>
-      )}
       <a class="map-link" href={"/?spot=" + pin.slug + (result.clear ? "&hour=" + result.clear.time : "")}>
         Open {pin.name} on the map
       </a>
       <section>
-        <h2>
-          {pin.name} at <time>{stamp(start)}</time>
-        </h2>
+        <h2>{pin.name} readings</h2>
+        <p>
+          Cloud and moon for <time datetime={iso(start)}>{stamp(start)}</time>.
+        </p>
         <dl>
-          {[
-            ["Aurora probability", pct(now.aurora)],
-            ["Cloud opacity", pct(now.cloud)],
-            ["Kp index", Number(data.kp.toFixed(1)) + "/9"],
-            ["Moon illumination", pct(now.moon)],
-          ].map(([label, value]) => (
+          {measurements.map(({ name, value, unitText }) => (
             <div>
-              <dt>{label}</dt>
-              <dd>{value}</dd>
+              <dt>{name}</dt>
+              <dd>
+                {value}
+                {unitText}
+              </dd>
             </div>
           ))}
         </dl>
@@ -343,14 +543,14 @@ function report(data: Snapshot, place: Location | undefined, name: string | unde
         </p>
       </section>
       <section>
-        <h2>Hourly outlook</h2>
+        <h2>Cloud and darkness outlook</h2>
         {rows.length === 0 ? (
           <p>No twilight or darkness remains tonight.</p>
         ) : (
           <>
             <p>
-              We use the latest aurora reading for every hour. Highlighted hours have full darkness and no more than 25%
-              estimated cloud opacity.
+              Hourly visibility assumes unchanged aurora activity. Highlighted hours have full darkness and no more than
+              25% estimated cloud opacity.
             </p>
             <table>
               <thead>
@@ -379,31 +579,7 @@ function report(data: Snapshot, place: Location | undefined, name: string | unde
       </section>
     </>
   );
-  return { pin, description: answer + detail, body };
-}
-function Sources({ data }: { data: Snapshot }) {
-  return (
-    <section>
-      <h2>Sources</h2>
-      <p>
-        <a href={ovation}>NOAA SWPC OVATION</a> {sourceStamp(observed(data))}
-      </p>
-      <p>
-        <a href="https://services.swpc.noaa.gov/json/planetary_k_index_1m.json">NOAA Kp index</a>{" "}
-        {sourceStamp(data.kpObserved)}
-      </p>
-      {data.windObserved != null && (
-        <p>
-          <a href="https://services.swpc.noaa.gov/json/rtsw/rtsw_wind_1m.json">NOAA solar wind {data.source}</a>{" "}
-          {sourceStamp(data.windObserved)}
-        </p>
-      )}
-      <p>
-        <a href={met}>MET Norway Locationforecast 2.0</a> {sourceStamp(data.metUpdated)}
-      </p>
-      <p>Data from MET Norway (NLOD 2.0 / CC BY 4.0) and NOAA SWPC (Public Domain).</p>
-    </section>
-  );
+  return { pin, description: answer + detail, body, dataset, sources: feeds.body };
 }
 function documentPage(path: string, data: Snapshot, place: Location | undefined) {
   const name =
@@ -418,7 +594,7 @@ function documentPage(path: string, data: Snapshot, place: Location | undefined)
   const pin = place ?? outlook?.pin;
   const map = pin ? "/?spot=" + pin.slug : "/";
   return html`<!doctype html>${(
-      <Layout path={path} title={title} description={outlook?.description ?? unavailable}>
+      <Layout path={path} title={title} description={outlook?.description ?? unavailable} dataset={outlook?.dataset}>
         <header>
           <a href="/" class="brand">
             <Brand />
@@ -446,17 +622,18 @@ function documentPage(path: string, data: Snapshot, place: Location | undefined)
             </section>
           </article>
           <Links place={place} />
-          {outlook && <Sources data={data} />}
+          {outlook?.sources}
         </main>
       </Layout>
     )}`;
 }
 export async function publicPage(
-  path: string,
+  url: URL,
   head: boolean,
   load: () => Promise<Snapshot>,
   published: () => Promise<Snapshot | undefined>,
 ) {
+  const path = url.pathname;
   const response = (body: string, type = "text/html", status = 200) =>
     new Response(head ? null : body, {
       status,
@@ -464,8 +641,15 @@ export async function publicPage(
     });
   if (["/", "/checkout/cancel", "/checkout/success"].includes(path)) {
     if (head) return response("");
-    const data = path === "/" ? await published() : undefined;
-    return response(await home(data?.mode === "live" && data.field && data.places.length ? data : undefined));
+    const selected = path === "/" ? linkedPlace(url.searchParams) : undefined;
+    const data = selected ? await load() : path === "/" ? await published() : undefined;
+    return response(
+      await home(
+        data?.mode === "live" && data.field && data.places.length ? data : undefined,
+        selected,
+        url.searchParams,
+      ),
+    );
   }
   if (path === "/robots.txt") return response(robots, "text/plain");
   if (path === "/llms.txt") return response(index, "text/plain");
@@ -473,7 +657,7 @@ export async function publicPage(
   if (path !== hub && !place && path !== "/sitemap.xml") {
     const canonical = path.toLowerCase().replace(/\/+$/, "");
     if (canonical === hub || paths.has(canonical))
-      return new Response(null, { status: 308, headers: { Location: canonical } });
+      return new Response(null, { status: 301, headers: { Location: canonical + url.search } });
     const missing = (
       <Layout
         path={null}
@@ -503,11 +687,8 @@ export async function publicPage(
   if (head) return response("", path === "/sitemap.xml" ? "application/xml" : "text/html");
   const data = await load();
   if (path === "/sitemap.xml") {
-    const modified = Math.max(observed(data) || 0, data.kpObserved ?? 0, data.metUpdated ?? 0, data.windObserved ?? 0);
-    const date =
-      data.mode === "live" && Number.isFinite(modified) && modified > 0
-        ? "<lastmod>" + iso(modified) + "</lastmod>"
-        : "";
+    const updated = modified(data);
+    const date = updated ? "<lastmod>" + updated + "</lastmod>" : "";
     return response(
       '<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' +
         ["/", hub, ...paths.keys()].map((p) => "<url><loc>" + origin + p + "</loc>" + date + "</url>").join("") +

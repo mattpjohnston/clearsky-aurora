@@ -121,7 +121,10 @@ async function noaa(now: number, signal: AbortSignal) {
   const root = noaaBase + "json/";
   const [map, list] = (await Promise.all(
     ["ovation_aurora_latest", "planetary_k_index_1m"].map((name) => read(root + name + ".json", 300, signal)),
-  )) as [{ "Observation Time": string; coordinates: number[][] }, { estimated_kp: number; time_tag: string }[]];
+  )) as [
+    { "Observation Time": string; "Forecast Time"?: string; coordinates: number[][] },
+    { estimated_kp: number; time_tag: string }[],
+  ];
   const latest = list.at(-1);
   if (
     !latest ||
@@ -138,7 +141,14 @@ async function noaa(now: number, signal: AbortSignal) {
     if (lon >= -35 && lon <= 45 && y >= 40 && y <= 78) field[(y - 40) * 81 + lon + 35] = p;
   }
   if (field.includes(-1)) throw Error();
-  return { field, kp: latest.estimated_kp, observed: map["Observation Time"], kpObserved: utc(latest.time_tag) };
+  const valid = utc(map["Forecast Time"] ?? "");
+  return {
+    field,
+    kp: latest.estimated_kp,
+    observed: map["Observation Time"],
+    forecast: Number.isFinite(valid) ? new Date(valid).toISOString() : null,
+    kpObserved: utc(latest.time_tag),
+  };
 }
 type CloudLayers = {
   cloudLow?: number[];
@@ -225,6 +235,7 @@ export async function grid(demo = false, scheduled = false, previous?: Snapshot)
     mode: live ? "live" : "demo",
     kp: live ? solar.kp : 5.33,
     observed: live ? solar.observed : null,
+    forecast: live ? solar.forecast : null,
     field: live ? solar.field : null,
     places: samples
       .filter((s, i) => i < places.length || s.sample)
@@ -249,6 +260,7 @@ export type Snapshot = {
   start: number;
   mode: string;
   observed: string | null;
+  forecast?: string | null;
   kp: number;
   field: number[] | null;
   kpObserved?: number | null;

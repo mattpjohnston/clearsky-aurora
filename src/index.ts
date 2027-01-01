@@ -1,16 +1,13 @@
-import monoLicense from "./web/paper-mono-LICENSE.txt?raw";
-import sansLicense from "./web/instrument-sans-LICENSE.txt?raw";
 import relief from "./web/relief.jpg?inline";
 import { entitlement, webhook } from "./entitlements";
 import { checkout, stripeMode } from "./checkout";
-import { ogPng } from "./og";
+import preview from "./web/og.png?inline";
 import { faviconIco } from "./favicon";
 import faviconSvg from "./web/favicon.svg?raw";
 import { grid, latest, archive, solarWind } from "./sky";
-import { publicPage } from "./pages";
+import { publicPage, stylesheet } from "./pages";
 import report from "./web/report.css?raw";
 import coast from "./coast.json?raw";
-import css from "./web/style.css?raw";
 import app from "./web/app.js?raw";
 import map from "./web/map.js?raw";
 import sky from "./web/sky.js?raw";
@@ -25,22 +22,29 @@ export interface Env {
   STRIPE_WEBHOOK_SECRET?: string;
   STRIPE_TEST_SECRET_KEY?: string;
 }
-function fontBytes(url: string) {
-  return Uint8Array.from(atob(url.slice(url.indexOf(",") + 1)), (c) => c.charCodeAt(0));
+// Decode each static file on its first request so map HTML never pays for the images.
+function binaryAsset(url: string, type: string) {
+  let bytes: Uint8Array | undefined;
+  return {
+    type,
+    body: () => (bytes ??= Uint8Array.from(atob(url.slice(url.indexOf(",") + 1)), (c) => c.charCodeAt(0))),
+  };
 }
-const fonts = new Map([
-  ["/fonts/paper-mono.woff2", fontBytes(mono)],
-  ["/fonts/instrument-sans.woff2", fontBytes(sans)],
+const files = new Map([
+  ["/fonts/paper-mono.woff2", binaryAsset(mono, "font/woff2")],
+  ["/fonts/instrument-sans.woff2", binaryAsset(sans, "font/woff2")],
+  ["/og.png", binaryAsset(preview, "image/png")],
+  ["/relief.jpg", binaryAsset(relief, "image/jpeg")],
 ]);
 const assets = new Map([
   ["/app.js", app],
   ["/report.css", report],
-  ["/map.js", map.replace("RELIEF", relief)],
+  ["/map.js", map],
   ["/sky.js", sky],
   ["/destination.js", destination],
   ["/locations.js", catalogue],
   ["/coast.json", coast],
-  ["/style.css", css + "\n/* " + monoLicense + "\n" + sansLicense + " */"],
+  ["/style.css", stylesheet],
 ]);
 export default {
   async scheduled(_event: ScheduledController, env: Env) {
@@ -58,15 +62,18 @@ export default {
       return entitlement(url.searchParams, env.SKY, stripeMode(stripeKey));
     const head = request.method === "HEAD";
     if (!head && request.method !== "GET") return new Response(null, { status: 405 });
-    const font = fonts.get(path);
-    if (font)
-      return new Response(head ? null : font, {
+    const file = files.get(path);
+    if (file) {
+      const bytes = file.body();
+      return new Response(head ? null : bytes, {
         headers: {
-          "Content-Type": "font/woff2",
-          "Content-Length": String(font.length),
+          "Content-Type": file.type,
+          "Content-Length": String(bytes.length),
+          "X-Content-Type-Options": "nosniff",
           "Cache-Control": "public, max-age=86400",
         },
       });
+    }
     if (path === "/api/bz")
       return Response.json(await solarWind(), { headers: { "Cache-Control": "public, max-age=60" } });
     if (path === "/health") return Response.json({ ok: true, service: "clearsky-aurora" });
@@ -84,16 +91,11 @@ export default {
         headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=300" },
       });
     }
-    if (path === "/og.png" || path === "/favicon.ico" || path === "/favicon.svg") {
-      const body = path === "/og.png" ? ogPng() : path === "/favicon.ico" ? faviconIco() : faviconSvg;
-      return new Response(head ? null : body, {
+    if (path === "/favicon.ico" || path === "/favicon.svg") {
+      const ico = path === "/favicon.ico";
+      return new Response(head ? null : ico ? faviconIco() : faviconSvg, {
         headers: {
-          "Content-Type":
-            path === "/og.png"
-              ? "image/png"
-              : path === "/favicon.ico"
-                ? "image/x-icon"
-                : "image/svg+xml; charset=utf-8",
+          "Content-Type": ico ? "image/x-icon" : "image/svg+xml; charset=utf-8",
           "Cache-Control": "public, max-age=86400",
           "X-Content-Type-Options": "nosniff",
         },
@@ -111,6 +113,6 @@ export default {
           "Cache-Control": "public, max-age=0, must-revalidate",
         },
       });
-    return publicPage(path, head, snapshot, published);
+    return publicPage(url, head, snapshot, published);
   },
 } satisfies ExportedHandler<Env>;

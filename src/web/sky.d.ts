@@ -17,10 +17,15 @@ type Outlook = { label: string; location: Location; night: [number, number] | nu
   | { clear: Reading; pin: Location; title: string }
   | { clear?: never; pin?: never; title?: never }
 );
-export function placeOutlook(data: Snapshot, pin: Location): Outlook & { peak?: never };
-export const ukPlaces: Location[];
+export function placeOutlook(data: Snapshot, pin: Location): Outlook & { peak?: never; summary?: never };
+export function linkedPlace(params: URLSearchParams): Location | undefined;
+export function linkedHour(params: URLSearchParams, start: number, remaining?: number): number | null;
 export function ukOutlook(data: Snapshot): Outlook & { peak: number; summary: string };
 export function nightPeriod(start: number): { hours: number; noon: number };
 export function clearHour(row: Reading): boolean;
 export function activity(kp: number): string;
+export function cloudUpdates(
+  data: Snapshot,
+  pin: Location,
+): { local: number | null | undefined; newest: number | null | undefined };
 export function freshness(data: Snapshot, now: number, windTime?: number): { stale: boolean; label: string };

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mock } from "node:test";
-import { report } from "./reports.mjs";
+import { report, withoutSnapshot } from "./reports.mjs";
 import { isolatedStats } from "./cold.mjs";
 
 const hour = 3600000;
@@ -38,6 +38,7 @@ export function captureCard() {
 
 async function checkJourney(browser, origin) {
   const page = await browser.newPage({ viewport: phone, hasTouch: true });
+  await withoutSnapshot(page, origin);
   const data = snapshot();
   await page.addInitScript(captureCard);
   await page.clock.setFixedTime(start);
@@ -93,7 +94,7 @@ async function checkJourney(browser, origin) {
   assert.ok(air.opaque > 0 && air.fraction > 0.5 && air.distinct > 20, JSON.stringify(air));
   assert.match(await page.locator("#best").innerText(), /Best chance tonight\s+Orkney\s+1 Jan 19:00 GMT/);
   assert.match(await page.locator("#summary").textContent(), /Orkney.*15%/);
-  assert.equal(await page.locator("#status").innerText(), "NOAA just now · MET Norway 4h ago");
+  assert.equal(await page.locator("#status").innerText(), "Oldest inputs · NOAA just now · MET Norway 4h ago");
   await marker.focus();
   await page.keyboard.press("Enter");
   assert.equal(await page.locator("#place").innerText(), "Orkney");
@@ -221,7 +222,10 @@ async function checkJourney(browser, origin) {
   await download;
   const card = await page.evaluate(() => window.card);
   const copy = card.map(([line]) => line).join("\n");
-  assert.match(copy, /One aurora reading for all hours.*NOAA 2027-01-01 11:00 UTC.*MET Norway 2027-01-01 01:00 UTC/);
+  assert.match(
+    copy,
+    /Assumes unchanged aurora activity.*NOAA observed 2027-01-01 11:00 UTC.*Forecast time unavailable.*Oldest MET Norway grid input 2027-01-01 01:00 UTC/,
+  );
   assert.match(copy, /Exported 2027-01-01 16:00 UTC/);
   assert.match(copy, /Tonight +Aurora possible/);
   assert.doesNotMatch(copy, /No full darkness|Aurora shown at its latest reading/);
@@ -283,6 +287,7 @@ async function checkReplayOverview(browser, origin) {
 async function checkClock(browser, origin) {
   const page = await browser.newPage({ viewport: phone });
   const evening = start + 4 * hour;
+  await withoutSnapshot(page, origin);
   await page.clock.install({ time: evening + 57 * 60000 });
   let data = snapshot(evening);
   let offline = false;
@@ -379,6 +384,7 @@ async function checkLoading(browser, origin) {
 
 async function checkLayout(browser, origin) {
   const page = await browser.newPage({ viewport: phone, hasTouch: true });
+  await withoutSnapshot(page, origin);
   await page.clock.setFixedTime(start);
   await page.route("**/api/grid", (r) => r.fulfill({ json: snapshot() }));
   await page.route("**/api/bz", (r) => r.fulfill({ json: {} }));
