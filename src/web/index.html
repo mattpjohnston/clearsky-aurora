@@ -17,7 +17,8 @@
   <section id="panel">
     <div id="details" hidden>
       <button id="back" data-icon="back" aria-label="Overview"><span>Overview</span></button>
-      <h2 id="place" tabindex="-1" aria-describedby="verdict reason night"></h2>
+      <h2 id="place" tabindex="-1" aria-describedby="county verdict reason night"></h2>
+      <span id="county"></span>
       <span id="coords"></span>
       <strong id="verdict" aria-live="polite"></strong>
       <p id="reason"></p>
@@ -81,6 +82,7 @@
       <button class="primary">Find</button>
       <p id="searchMessage" role="status"></p>
     </form>
+    <div id="matches"></div>
     <p>We send postcodes and unlisted place names to Postcodes.io.</p>
     <div id="spots"></div>
   </div>

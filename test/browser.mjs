@@ -167,7 +167,8 @@ try {
     if (width === 390) {
       let requests = 0;
       await page.route("https://api.postcodes.io/**", (r) => {
-        if (r.request().url().endsWith("places?q=Unknown%20city%20name")) return r.fulfill({ json: { result: [] } });
+        if (r.request().url().endsWith("places?limit=100&q=Unknown%20city%20name"))
+          return r.fulfill({ json: { result: [] } });
         requests++;
         assert.match(r.request().url(), /EH1%201YZ$/);
         return r.fulfill({ json: { result: { latitude: 55.95, longitude: -3.19 } } });

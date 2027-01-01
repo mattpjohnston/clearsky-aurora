@@ -44,12 +44,37 @@ async function checkJourney(browser, origin) {
   await page.route("**/api/grid", (r) => r.fulfill({ json: data }));
   await page.route("**/api/bz", (r) => r.fulfill({ json: {} }));
   await page.route("https://api.postcodes.io/**", (r) => {
-    const path = new URL(r.request().url()).pathname;
+    const { pathname: path, searchParams } = new URL(r.request().url());
     if (path === "/outcodes/EH1") return r.fulfill({ json: { result: { latitude: 55.95, longitude: -3.19 } } });
-    if (path === "/places" && new URL(r.request().url()).searchParams.get("q") === "Whitby") {
-      return r.fulfill({ json: { result: [{ name_1: "Whitby", latitude: 54.49, longitude: -0.61 }] } });
-    }
-    return r.abort();
+    if (path !== "/places") return r.abort();
+    const places = {
+      Sheffield: [
+        { name_1: "Sheffield", local_type: "Village", county_unitary: "Cornwall", latitude: 50.09, longitude: -5.56 },
+        { name_1: "Sheffield", local_type: "City", district_borough: "Sheffield", latitude: 53.38, longitude: -1.47 },
+      ],
+      Ashford: [
+        { name_1: "Ashford", local_type: "Hamlet", county_unitary: "Devon", latitude: 50.3, longitude: -3.7 },
+        { name_1: "Ashford", local_type: "Town", county_unitary: "Surrey", latitude: 51.43, longitude: -0.46 },
+        { name_1: "Ashford", local_type: "Town", county_unitary: "Kent", latitude: 51.15, longitude: 0.87 },
+      ],
+      Newport: [
+        { name_1: "Newport", local_type: "Town", county_unitary: "Isle of Wight", latitude: 50.7, longitude: -1.29 },
+        {
+          name_1: "Casnewydd",
+          name_2: "Newport",
+          local_type: "City",
+          county_unitary: "Newport",
+          latitude: 51.59,
+          longitude: -3,
+        },
+      ],
+      Whitby: [{ name_1: "Whitby", latitude: 54.49, longitude: -0.61 }],
+      Hull: [{ name_1: "Kingston upon Hull", latitude: 53.74, longitude: -0.34 }],
+      "Stoke on Trent": [{ name_1: "Stoke-on-Trent", latitude: 53, longitude: -2.18 }],
+      "Kings Lynn": [{ name_1: "King's Lynn", latitude: 52.75, longitude: 0.4 }],
+      Swansea: [{ name_1: "Abertawe", name_2: "Swansea", latitude: 51.62, longitude: -3.94 }],
+    };
+    return r.fulfill({ json: { result: places[searchParams.get("q")] ?? [] } });
   });
   const button = (name) => page.getByRole("button", { name, exact: true });
   await page.goto(origin);
@@ -66,12 +91,44 @@ async function checkJourney(browser, origin) {
   assert.equal(await page.locator("#aVal").textContent(), "40%");
   assert.equal(await page.locator("#stamp").innerText(), "1 Jan\n19:00 GMT");
   await button("Overview").click();
+  await page.locator("#overview").waitFor();
   assert.ok(await marker.evaluate((n) => n === document.activeElement));
   await page.getByRole("slider").press("Home");
   await page.getByRole("button", { name: /^Best chance tonight/ }).click();
   assert.equal(new URL(page.url()).searchParams.get("spot"), "orkney");
   await page.goBack();
   assert.ok(await page.locator("#overview").isVisible());
+
+  async function search(query) {
+    await button("Find a place").click();
+    await page.locator("#code").fill(query);
+    await page.keyboard.press("Enter");
+  }
+  await search("Sheffield");
+  await page.getByRole("heading", { name: "Sheffield" }).waitFor();
+  assert.equal(new URLSearchParams(new URL(page.url()).hash.slice(1)).get("lat"), "53.38");
+  assert.ok(await page.getByText("South Yorkshire", { exact: true }).isVisible());
+  await search("Newport");
+  const choices = page.getByRole("dialog").getByRole("button", { name: /Newport/ });
+  await choices.first().waitFor();
+  assert.match(await choices.first().innerText(), /City/);
+  assert.match(await choices.last().innerText(), /Isle of Wight/);
+  await page.locator("#code").fill("Ashford");
+  assert.equal(await choices.count(), 0);
+  await page.keyboard.press("Enter");
+  const kent = page.getByRole("button", { name: /Ashford.*Kent/ });
+  await kent.waitFor();
+  assert.ok(await page.getByRole("button", { name: /Ashford.*Surrey/ }).isVisible());
+  assert.equal(await page.getByRole("button", { name: /Ashford.*Devon/ }).count(), 0);
+  await kent.press("Enter");
+  await page.reload();
+  await page.getByRole("heading", { name: "Ashford", exact: true }).waitFor();
+  assert.ok(await page.getByText("Kent", { exact: true }).isVisible());
+  assert.equal(new URLSearchParams(new URL(page.url()).hash.slice(1)).get("lon"), "0.87");
+  await button("Save pin").click();
+  await search("Ashford");
+  await page.getByRole("button", { name: /Ashford.*Surrey/ }).click();
+  assert.ok(await page.getByText("Surrey", { exact: true }).isVisible());
 
   for (const query of [
     "Birmingham",
@@ -84,11 +141,18 @@ async function checkJourney(browser, origin) {
     "Durham",
     "Skye",
     "Whitby",
+    "Hull",
+    "Stoke on Trent",
+    "Kings Lynn",
+    "Swansea",
+    "Ballymena",
+    "Enniskillen",
+    "Coleraine",
+    "Larne",
+    "Strabane",
     "EH1",
   ]) {
-    await button("Find a place").click();
-    await page.locator("#code").fill(query);
-    await page.keyboard.press("Enter");
+    await search(query);
     const name = query === "Skye" ? "Isle of Skye" : query === "Londonderry" ? "Derry" : query;
     await page.getByRole("heading", { name, exact: true }).waitFor();
     assert.ok(await page.locator("#place").evaluate((n) => n === document.activeElement));
@@ -103,6 +167,7 @@ async function checkJourney(browser, origin) {
   assert.equal(await page.locator("#verdict").getAttribute("aria-live"), "polite");
   assert.equal(await page.locator("#verdict").innerText(), "Aurora possible");
   assert.match(await page.locator("#reason").innerText(), /Not fully dark at 16:00 GMT/);
+  assert.ok(await page.locator("#night").isVisible(), "Show darkness times on phones");
   assert.match(await page.locator("#night").innerText(), /18:10 GMT to 06:30 GMT/);
   const slider = page.getByRole("slider");
   await slider.press("ArrowRight");
@@ -262,6 +327,8 @@ async function checkLayout(browser, origin) {
   await page.clock.setFixedTime(start);
   await page.route("**/api/grid", (r) => r.fulfill({ json: snapshot() }));
   await page.route("**/api/bz", (r) => r.fulfill({ json: {} }));
+  await page.goto(origin + "/?spot=york");
+  await page.getByRole("heading", { name: "York", exact: true }).waitFor();
   await page.goto(origin);
   await page.locator("#markers button").first().waitFor();
   await page.evaluate(() => document.fonts.ready);
@@ -289,16 +356,38 @@ async function checkLayout(browser, origin) {
   const rows = await reason.evaluate((n) => n.offsetHeight / parseFloat(getComputedStyle(n).lineHeight));
   assert.ok(rows <= 3, "Selected hour should fit at 200% text zoom, got " + rows + " lines");
   await page.getByRole("button", { name: "Overview" }).click();
-  await page.goto(origin + "/?spot=york");
+  await page.locator("#overview").waitFor();
+  await page.goBack();
+  assert.equal(new URL(page.url()).searchParams.get("spot"), "york");
   await page.getByRole("heading", { name: "York", exact: true }).waitFor();
   assert.ok((await page.getByRole("button", { name: "York, selected place" }).boundingBox()).width >= 48);
-  await page.setViewportSize({ width: 844, height: 390 });
-  await page.goto(origin);
-  await page.locator("#markers button").first().waitFor();
-  const link = await page.getByRole("link", { name: "UK outlook" }).boundingBox();
-  assert.ok(link.width >= 48 && link.height >= 48, JSON.stringify(link));
   const session = await page.context().newCDPSession(page);
   const touch = (type, ...touchPoints) => session.send("Input.dispatchTouchEvent", { type, touchPoints });
+  const reset = page.getByRole("button", { name: "Reset map" });
+  const marker = page.getByRole("button", { name: /^Orkney, best chance/ });
+  for (const { width, height, fingers } of [
+    { width: 390, height: 1100, fingers: [90] },
+    { width: 844, height: 390, fingers: [555, 655] },
+  ]) {
+    await page.setViewportSize({ width, height });
+    await page.goto(origin);
+    await marker.waitFor();
+    const link = await page.getByRole("link", { name: "UK outlook" }).boundingBox();
+    assert.ok(link.width >= 48 && link.height >= 48, JSON.stringify(link));
+    await page.getByRole("button", { name: "Zoom in" }).click();
+    await reset.waitFor();
+    const before = await marker.boundingBox();
+    const drag = (y) => fingers.map((x, id) => ({ x, y, id }));
+    await touch("touchStart", ...drag(173));
+    await touch("touchMove", ...drag(143));
+    await touch("touchMove", ...drag(116));
+    await touch("touchEnd");
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+    assert.equal(await page.evaluate(() => window.scrollY), 0);
+    assert.ok(Math.abs((await marker.boundingBox()).y - before.y + 57) < 2, "Vertical pan at " + width + "px");
+    await reset.click();
+    await reset.waitFor({ state: "hidden" });
+  }
   const fingers = (span) => [
     { x: 625 - span, y: 155, id: 1 },
     { x: 625 + span, y: 155, id: 2 },
@@ -314,5 +403,5 @@ async function checkLayout(browser, origin) {
   await touch("touchEnd");
   await page.waitForFunction(() => window.scrollY > 0);
   await page.close();
-  console.log("Text zoom, landscape targets, pinch and page scrolling passed");
+  console.log("Text zoom, Back after Overview, touch targets, zoomed panning, pinch and page scrolling passed");
 }

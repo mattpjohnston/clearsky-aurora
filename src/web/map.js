@@ -540,12 +540,16 @@ export async function setup(select) {
     pinch = distance();
   };
   map.onpointermove = (e) => {
-    if (!pointers.has(e.pointerId)) return;
+    const previous = pointers.get(e.pointerId);
+    if (!previous) return;
     pointers.set(e.pointerId, e);
     if (pointers.size === 2) {
       const [a, b] = pointers.values();
       const bounds = map.getBoundingClientRect();
       const span = distance();
+      // Each pointer contributes half the movement of the pinch centre.
+      dx += (e.clientX - previous.clientX) / 2;
+      dy += (e.clientY - previous.clientY) / 2;
       if (pinch && span)
         zoomBy(
           span / pinch,
@@ -557,7 +561,7 @@ export async function setup(select) {
     }
     if (!drag) return;
     dx = clamp(drag[2] + e.clientX - drag[0], -30 * scale, 28 * scale);
-    if (e.pointerType !== "touch") dy = clamp(drag[3] + e.clientY - drag[1], -24 * scale, 29 * scale);
+    dy = clamp(drag[3] + e.clientY - drag[1], -24 * scale, 29 * scale);
     map.style.transform = "translate(" + (dx - drag[2]) + "px," + (dy - drag[3]) + "px)";
   };
   map.onpointerup = map.onpointercancel = (e) => {
@@ -581,9 +585,13 @@ export async function setup(select) {
   ])
     el(id).onclick = () => zoomBy(factor);
   el("options").onchange = () => invalidate({ land: false, markers: true, air: true });
-  new ResizeObserver(() => {
+  const resize = new ResizeObserver(() => {
+    const page = document.documentElement;
+    map.classList.toggle("pan-both", page.scrollHeight <= page.clientHeight);
     if (w !== map.clientWidth || height !== map.clientHeight) invalidate();
-  }).observe(map);
+  });
+  resize.observe(map);
+  resize.observe(document.body);
   layout();
   sync();
   return (state, focus = false) => {

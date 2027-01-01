@@ -44,6 +44,7 @@ for (const item of document.querySelectorAll("[data-icon]")) icon(item);
 const set = (id, text) => (el(id).textContent = text);
 const pct = (x) => Math.round(x) + "%";
 const coord = (p) => [p.lat, p.lon].map((n) => n.toFixed(3)).join(",");
+const placeName = (pin) => (pin.county ? pin.name + ", " + pin.county : pin.name);
 const state = { h: 0, offset: 0, replay: false };
 const start = () => state.data.start + state.offset * H;
 let render,
@@ -175,6 +176,7 @@ function overview(row) {
 function updateDetails() {
   const { pin } = state;
   set("place", pin.name);
+  set("county", pin.county ?? "");
   set("coords", coord(pin));
   set(
     "save",
@@ -420,18 +422,20 @@ function update(focus = false) {
   scrub(focus);
 }
 let opener;
-function writeView(push = false) {
+function writeView(entry) {
   if (location.pathname !== "/") return;
   const url = new URL("/", location.origin);
   if (!el("details").hidden) {
-    const { lat, lon, name } = state.pin;
+    const { lat, lon, name, county } = state.pin;
     const spot = locations.find((place) => place.lat === lat && place.lon === lon && place.name === name);
     if (spot) url.searchParams.set("spot", spot.slug);
     // A postcode or GPS fix belongs in the fragment so it never reaches the server.
-    else url.hash = new URLSearchParams({ lat, lon, name });
+    else url.hash = new URLSearchParams(county ? { lat, lon, name, county } : { lat, lon, name });
   }
   if (!state.replay && state.h) url.searchParams.set("hour", series[state.h].time);
-  if (location.href !== url.href) history[push ? "pushState" : "replaceState"](null, "", url);
+  if (location.href === url.href) return;
+  if (entry) history.pushState(entry, "", url);
+  else history.replaceState(el("details").hidden ? null : history.state, "", url);
 }
 function select(pin, focus = false, push = true) {
   if (!inForecastArea(pin.lat, pin.lon)) {
@@ -441,11 +445,12 @@ function select(pin, focus = false, push = true) {
   }
   modal.close();
   if (push) opener = document.activeElement;
+  const fromOverview = el("details").hidden;
   state.pin = pin;
   el("overview").hidden = true;
   el("details").hidden = false;
   update(focus || innerWidth < 840);
-  writeView(push);
+  writeView(push ? { fromOverview } : null);
   el("place").focus({ preventScroll: true });
   if (push && el("verdict").getBoundingClientRect().bottom > innerHeight)
     el("details").scrollIntoView({ block: "nearest" });
@@ -468,7 +473,8 @@ function overviewView() {
   (target ?? el("locate")).focus();
   opener = null;
 }
-el("back").onclick = overviewView;
+// A direct link has no in-app overview to return to.
+el("back").onclick = () => (history.state?.fromOverview ? history.back() : overviewView());
 
 const towns = [
   ...locations,
@@ -483,6 +489,11 @@ const towns = [
   { name: "Newry", lat: 54.18, lon: -6.34 },
   { name: "Lisburn", lat: 54.51, lon: -6.04 },
   { name: "Armagh", lat: 54.35, lon: -6.65 },
+  { name: "Ballymena", county: "County Antrim", lat: 54.86, lon: -6.28 },
+  { name: "Enniskillen", county: "County Fermanagh", lat: 54.34, lon: -7.64 },
+  { name: "Coleraine", county: "County Londonderry", lat: 55.13, lon: -6.67 },
+  { name: "Larne", county: "County Antrim", lat: 54.85, lon: -5.81 },
+  { name: "Strabane", county: "County Tyrone", lat: 54.83, lon: -7.47 },
 ];
 const searchKey = (name) =>
   name
@@ -490,13 +501,15 @@ const searchKey = (name) =>
     .replaceAll("ø", "o")
     .normalize("NFD")
     .replace(/\p{Mark}/gu, "")
-    .replace(/\s+/g, " ")
+    .replace(/['’]/g, "")
+    .replace(/[\s-]+/g, " ")
     .trim();
 let lookup = 0;
 function inForecastArea(lat, lon) {
   return lat >= 40 && lat <= 78 && lon >= -35 && lon <= 45;
 }
 function searchMessage(message, invalid = false) {
+  el("matches").replaceChildren();
   set("searchMessage", message);
   if (invalid) el("code").setAttribute("aria-invalid", "true");
   else el("code").removeAttribute("aria-invalid");
@@ -509,6 +522,60 @@ function chooseLocation(pin, request) {
   }
   select(pin, true);
 }
+// Open Names omits metropolitan counties and sometimes repeats the town as its unitary authority.
+const countyDistricts = {
+  "Greater Manchester": [
+    "Bolton",
+    "Bury",
+    "Manchester",
+    "Oldham",
+    "Rochdale",
+    "Salford",
+    "Stockport",
+    "Tameside",
+    "Trafford",
+    "Wigan",
+  ],
+  Merseyside: ["Knowsley", "Liverpool", "Sefton", "St Helens", "Wirral"],
+  "South Yorkshire": ["Barnsley", "Doncaster", "Rotherham", "Sheffield"],
+  "Tyne and Wear": ["Gateshead", "Newcastle upon Tyne", "North Tyneside", "South Tyneside", "Sunderland"],
+  "West Midlands": ["Birmingham", "Coventry", "Dudley", "Sandwell", "Solihull", "Walsall", "Wolverhampton"],
+  "West Yorkshire": ["Bradford", "Calderdale", "Kirklees", "Leeds", "Wakefield"],
+  Bedfordshire: ["Luton"],
+  Berkshire: ["Slough"],
+  Wiltshire: ["Swindon"],
+};
+function countyFor(place) {
+  const area = place.county_unitary || place.district_borough;
+  return (
+    Object.keys(countyDistricts).find((county) => countyDistricts[county].includes(area)) ||
+    area ||
+    place.region ||
+    place.country
+  );
+}
+function placeMatches(places, query) {
+  const rank = (p) => ({ "Capital City": 0, City: 0, Town: 1 })[p.local_type] ?? 2;
+  const exact = places.filter((p) => [p.name_1, p.name_2].some((name) => name && searchKey(name) === query));
+  const towns = exact.filter((p) => rank(p) < 2);
+  return towns.length ? towns.sort((a, b) => rank(a) - rank(b)) : exact;
+}
+function showMatches(matches, name, request) {
+  if (matches.length > 1) searchMessage("Which " + name + " do you mean?");
+  for (const match of matches) {
+    const { latitude: lat, longitude: lon } = match;
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) throw Error();
+    const pin = { name, lat, lon, county: countyFor(match) };
+    if (matches.length === 1) return chooseLocation(pin, request);
+    const button = document.createElement("button");
+    const detail = document.createElement("span");
+    detail.textContent = [match.local_type, match.outcode || (!pin.county && coord(pin))].filter(Boolean).join(" · ");
+    button.append(placeName(pin) + " ", detail);
+    button.onclick = () => chooseLocation(pin, request);
+    el("matches").append(button);
+  }
+  el("matches").firstElementChild.focus();
+}
 el("locate").onclick = () => {
   ++lookup;
   searchMessage("");
@@ -516,7 +583,7 @@ el("locate").onclick = () => {
   el("spots").replaceChildren();
   for (const p of [...saved, ...state.data.places.slice(0, 12)]) {
     const button = document.createElement("button");
-    button.textContent = p.name;
+    button.textContent = placeName(p);
     button.onclick = () => select(p, true);
     el("spots").append(button);
   }
@@ -551,7 +618,8 @@ el("postcode").onsubmit = async (e) => {
   let query = searchKey(text);
   if (query === "skye") query = "isle of skye";
   if (query === "londonderry") query = "derry";
-  const named = [...saved, ...towns, ...state.data.places].find((p) => searchKey(p.name) === query);
+  if (query === "hull") query = "kingston upon hull";
+  const named = [...towns, ...state.data.places].find((p) => searchKey(p.name) === query);
   if (named) return chooseLocation(named, request);
   const coordinates = text.match(/^([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*,\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))$/);
   if (coordinates) {
@@ -565,7 +633,9 @@ el("postcode").onsubmit = async (e) => {
     : "Place not found. Try a UK postcode or coordinates.";
   if (!postcode && !/^\p{L}[\p{L} .'’-]{1,79}$/u.test(text)) return searchMessage(missing, true);
   const name = postcode ? postcode.slice(1).filter(Boolean).join(" ") : text;
-  const path = postcode ? (postcode[2] ? "postcodes/" : "outcodes/") : "places?q=";
+  const savedCode = postcode && saved.find((p) => p.name === name);
+  if (savedCode) return chooseLocation(savedCode, request);
+  const path = postcode ? (postcode[2] ? "postcodes/" : "outcodes/") : "places?limit=100&q=";
   searchMessage(postcode ? "Looking up postcode…" : "Looking up place…");
   try {
     const response = await fetch("https://api.postcodes.io/" + path + encodeURIComponent(name), {
@@ -575,11 +645,10 @@ el("postcode").onsubmit = async (e) => {
     if (response.status === 404) return searchMessage(missing, true);
     if (!response.ok) throw Error();
     const { result } = await response.json();
-    if (request !== lookup) return;
-    const match = postcode ? result : result.find((p) => [p.name_1, p.name_2].some((n) => n && searchKey(n) === query));
-    if (!match) return searchMessage(missing, true);
-    if (!Number.isFinite(match.latitude) || !Number.isFinite(match.longitude)) throw Error();
-    chooseLocation({ name: postcode ? name : match.name_1, lat: match.latitude, lon: match.longitude }, request);
+    if (request !== lookup || !modal.open || el("search").hidden) return;
+    const matches = postcode ? [result].filter(Boolean) : placeMatches(result, query);
+    if (!matches.length) return searchMessage(missing, true);
+    showMatches(matches, name, request);
   } catch {
     if (request === lookup && modal.open && !el("search").hidden)
       searchMessage(
@@ -601,8 +670,8 @@ el("save").onclick = () => {
   const i = saved.findIndex((p) => coord(p) === coord(state.pin));
   if (i >= 0) saved.splice(i, 1);
   else if (saved.length < 5) {
-    const { lat, lon, name } = state.pin;
-    saved.push({ lat, lon, name });
+    const { lat, lon, name, county } = state.pin;
+    saved.push({ lat, lon, name, county });
   } else return el("alerts").click();
   store();
 };
@@ -620,7 +689,7 @@ el("alerts").onclick = () => {
     check.value = coord(p);
     const coordinates = document.createElement("code");
     coordinates.textContent = coord(p);
-    label.append(check, p.name, coordinates);
+    label.append(check, placeName(p), coordinates);
     el("pins").append(label);
   }
 };
@@ -703,7 +772,7 @@ el("export").onclick = () => {
   );
   ctx.fillStyle = tokenColor("text");
   ctx.font = "bold 175px Instrument Sans";
-  ctx.fillText(state.pin.name, 200, 550, 3350);
+  ctx.fillText(placeName(state.pin), 200, 550, 3350);
   ctx.font = "76px Paper Mono";
   const row = series[+el("hour").value];
   const rows = [
@@ -854,7 +923,12 @@ function restoreView() {
     slug != null
       ? locations.find((p) => p.slug === slug.toLowerCase())
       : inForecastArea(lat, lon)
-        ? { lat, lon, name: point.get("name")?.slice(0, 80) || "Dropped pin" }
+        ? {
+            lat,
+            lon,
+            name: point.get("name")?.slice(0, 80) || "Dropped pin",
+            county: point.get("county")?.slice(0, 80),
+          }
         : null;
   const hour = Number(params.get("hour") ?? "0");
   const h = hour > 48 ? (hour - start()) / H : hour;

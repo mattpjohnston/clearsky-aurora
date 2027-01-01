@@ -261,6 +261,10 @@ main {
   cursor: crosshair;
   overflow: clip;
 }
+/* Keep one-finger page scrolling whenever the timeline extends below the viewport. */
+#map.pan-both {
+  touch-action: none;
+}
 #markers button,
 #markers span {
   position: absolute;
@@ -411,6 +415,9 @@ dialog {
   text-wrap: balance;
 }
 #summary:empty,
+#county:empty,
+#matches:empty,
+#matches:not(:empty) ~ #spots,
 #searchMessage:empty {
   display: none;
 }
@@ -568,6 +575,10 @@ dd {
   grid-area: 1/1;
   overflow-wrap: anywhere;
 }
+#county {
+  color: var(--subtle);
+  font-size: var(--caption);
+}
 #reason {
   color: var(--text);
 }
@@ -678,6 +689,9 @@ input[type="checkbox"] {
   grid-column: 1/-1;
   margin: 0;
 }
+#search {
+  container-type: inline-size;
+}
 #postcode {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
@@ -689,6 +703,35 @@ input[type="checkbox"] {
   margin: 0;
   flex: 1;
   min-width: 0;
+}
+#matches {
+  display: grid;
+  gap: var(--sm);
+  margin-top: var(--sm);
+}
+#matches button {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  row-gap: 0;
+  text-align: start;
+  padding: var(--sm) var(--md);
+}
+#matches span {
+  color: var(--subtle);
+  font-size: var(--caption);
+}
+@container (width < 18rem) {
+  #matches button {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@container (width < 13rem) {
+  #postcode {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+#search:has(#matches:not(:empty)) #searchMessage {
+  color: var(--text);
 }
 #spots {
   display: grid;
