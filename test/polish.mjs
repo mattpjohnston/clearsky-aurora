@@ -70,6 +70,15 @@ async function checkJourney(browser, origin) {
       ],
       Whitby: [{ name_1: "Whitby", latitude: 54.49, longitude: -0.61 }],
       Hull: [{ name_1: "Kingston upon Hull", latitude: 53.74, longitude: -0.34 }],
+      Southend: [
+        { name_1: "Southend", local_type: "Village", latitude: 55.32, longitude: -5.64 },
+        { name_1: "Southend-on-Sea", local_type: "City", latitude: 51.54, longitude: 0.71 },
+      ],
+      Berwick: [
+        { name_1: "North Berwick", local_type: "Town", latitude: 56.06, longitude: -2.72 },
+        { name_1: "Berwick-upon-Tweed", local_type: "Town", latitude: 55.77, longitude: -2 },
+      ],
+      Barrow: [{ name_1: "Barrow-in-Furness", local_type: "Town", latitude: 54.11, longitude: -3.23 }],
       "Stoke on Trent": [{ name_1: "Stoke-on-Trent", latitude: 53, longitude: -2.18 }],
       "Kings Lynn": [{ name_1: "King's Lynn", latitude: 52.75, longitude: 0.4 }],
       Swansea: [{ name_1: "Abertawe", name_2: "Swansea", latitude: 51.62, longitude: -3.94 }],
@@ -90,14 +99,19 @@ async function checkJourney(browser, origin) {
   assert.equal(await page.locator("#place").innerText(), "Orkney");
   assert.equal(await page.locator("#aVal").textContent(), "40%");
   assert.equal(await page.locator("#stamp").innerText(), "1 Jan\n19:00 GMT");
+  const slider = page.getByRole("slider");
+  await slider.press("ArrowRight");
   await button("Overview").click();
   await page.locator("#overview").waitFor();
+  assert.match(await slider.getAttribute("aria-valuetext"), /^1 Jan 20:00 GMT/, "Overview keeps the chosen hour");
+  assert.equal(new URL(page.url()).searchParams.get("hour"), String(start + 4 * hour));
   assert.ok(await marker.evaluate((n) => n === document.activeElement));
-  await page.getByRole("slider").press("Home");
+  await slider.press("Home");
   await page.getByRole("button", { name: /^Best chance tonight/ }).click();
   assert.equal(new URL(page.url()).searchParams.get("spot"), "orkney");
   await page.goBack();
   assert.ok(await page.locator("#overview").isVisible());
+  assert.equal(await slider.inputValue(), "0", "Browser Back restores the previous overview");
 
   async function search(query) {
     await button("Find a place").click();
@@ -129,6 +143,16 @@ async function checkJourney(browser, origin) {
   await search("Ashford");
   await page.getByRole("button", { name: /Ashford.*Surrey/ }).click();
   assert.ok(await page.getByText("Surrey", { exact: true }).isVisible());
+
+  for (const [name, latitude] of [
+    ["Southend", "51.54"],
+    ["Berwick", "55.77"],
+    ["Barrow", "54.11"],
+  ]) {
+    await search(name);
+    await page.getByRole("heading", { name, exact: true }).waitFor();
+    assert.equal(new URLSearchParams(new URL(page.url()).hash.slice(1)).get("lat"), latitude, name);
+  }
 
   for (const query of [
     "Birmingham",
@@ -169,7 +193,6 @@ async function checkJourney(browser, origin) {
   assert.match(await page.locator("#reason").innerText(), /Not fully dark at 16:00 GMT/);
   assert.ok(await page.locator("#night").isVisible(), "Show darkness times on phones");
   assert.match(await page.locator("#night").innerText(), /18:10 GMT to 06:30 GMT/);
-  const slider = page.getByRole("slider");
   await slider.press("ArrowRight");
   assert.equal(await slider.getAttribute("aria-valuetext"), "1 Jan 17:00 GMT, 40% aurora, 15% cloud, Not fully dark");
   assert.equal(new URL(page.url()).searchParams.get("hour"), String(start + hour));
@@ -228,9 +251,33 @@ async function checkJourney(browser, origin) {
 }
 export async function polish(browser, origin) {
   await checkJourney(browser, origin);
+  await checkReplayOverview(browser, origin);
   await checkClock(browser, origin);
   await checkLoading(browser, origin);
   await checkLayout(browser, origin);
+}
+
+async function checkReplayOverview(browser, origin) {
+  const page = await browser.newPage({ viewport: phone });
+  await page.clock.setFixedTime(start);
+  await page.route("**/api/grid", (r) => r.fulfill({ json: snapshot() }));
+  await page.route("**/api/bz", (r) => r.fulfill({ json: {} }));
+  const frame = start - hour / 4;
+  await page.route("**/api/history", (r) =>
+    r.fulfill({ json: { [start - hour]: snapshot(start - hour), [frame]: snapshot(frame) } }),
+  );
+  await page.goto(origin);
+  const replay = page.getByRole("button", { name: "72h replay" });
+  await replay.click();
+  const slider = page.getByRole("slider");
+  await page.getByRole("slider", { name: "Archived frame" }).press("End");
+  await page.getByRole("button", { name: "Orkney, selected place" }).click();
+  await page.getByRole("button", { name: "Overview" }).click();
+  await page.locator("#overview").waitFor();
+  assert.equal(await replay.getAttribute("aria-pressed"), "true", "Overview keeps replay open");
+  assert.match(await slider.getAttribute("aria-valuetext"), /^1 Jan 15:45 GMT/, "Overview keeps the archived frame");
+  await page.close();
+  console.log("Overview preserves replay and its selected frame");
 }
 
 async function checkClock(browser, origin) {
@@ -265,10 +312,18 @@ async function checkClock(browser, origin) {
   assert.match(await slider.getAttribute("aria-valuetext"), /^Now 00:00 GMT, 40% aurora, 22% cloud/);
   assert.equal(await page.locator("#cVal").textContent(), "22%");
   assert.equal(await slider.getAttribute("max"), "45");
+  const overview = page.getByRole("button", { name: "Overview" });
+  await overview.click();
   await slider.press("ArrowRight");
+  await page.getByRole("button", { name: "Orkney, selected place" }).click();
   await page.clock.fastForward(2 * hour);
   assert.match(await slider.getAttribute("aria-valuetext"), /^Now 02:00 GMT/);
   assert.ok(!new URL(page.url()).searchParams.has("hour"));
+  await overview.click();
+  await page.locator("#overview").waitFor();
+  assert.ok(await page.getByRole("dialog").isHidden(), "An elapsed overview hour should not open a dialog");
+  assert.match(await slider.getAttribute("aria-valuetext"), /^Now 02:00 GMT/);
+  assert.equal(page.url(), origin + "/");
 
   offline = false;
   data = snapshot(Date.UTC(2027, 2, 28, 20));
@@ -377,10 +432,21 @@ async function checkLayout(browser, origin) {
     await page.getByRole("button", { name: "Zoom in" }).click();
     await reset.waitFor();
     const before = await marker.boundingBox();
+    // Chromium can redirect a touch near a marker to its button.
+    const hits = await page.locator("#map").evaluateHandle((map) => {
+      const targets = [];
+      map.addEventListener("pointerdown", (e) => targets.push(e.target.closest("button")?.innerText ?? "map"));
+      return targets;
+    });
     const drag = (y) => fingers.map((x, id) => ({ x, y, id }));
-    await touch("touchStart", ...drag(173));
-    await touch("touchMove", ...drag(143));
-    await touch("touchMove", ...drag(116));
+    await touch("touchStart", ...drag(310));
+    assert.deepEqual(
+      await hits.jsonValue(),
+      fingers.map(() => "map"),
+      "Every finger starts on empty map",
+    );
+    await touch("touchMove", ...drag(280));
+    await touch("touchMove", ...drag(253));
     await touch("touchEnd");
     await page.evaluate(() => new Promise(requestAnimationFrame));
     assert.equal(await page.evaluate(() => window.scrollY), 0);

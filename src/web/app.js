@@ -473,8 +473,14 @@ function overviewView() {
   (target ?? el("locate")).focus();
   opener = null;
 }
-// A direct link has no in-app overview to return to.
-el("back").onclick = () => (history.state?.fromOverview ? history.back() : overviewView());
+// Overview closes the place but keeps the timeline. Browser Back restores the previous URL.
+let closingPlace = false;
+el("back").onclick = () => {
+  if (!history.state?.fromOverview) return overviewView();
+  if (closingPlace) return;
+  closingPlace = true;
+  history.back();
+};
 
 const towns = [
   ...locations,
@@ -504,6 +510,14 @@ const searchKey = (name) =>
     .replace(/['’]/g, "")
     .replace(/[\s-]+/g, " ")
     .trim();
+const aliases = new Map([
+  ["skye", "isle of skye"],
+  ["londonderry", "derry"],
+  ["hull", "kingston upon hull"],
+  ["southend", "southend on sea"],
+  ["berwick", "berwick upon tweed"],
+  ["barrow", "barrow in furness"],
+]);
 let lookup = 0;
 function inForecastArea(lat, lon) {
   return lat >= 40 && lat <= 78 && lon >= -35 && lon <= 45;
@@ -615,10 +629,8 @@ el("postcode").onsubmit = async (e) => {
   e.preventDefault();
   const request = ++lookup;
   const text = el("code").value.trim();
-  let query = searchKey(text);
-  if (query === "skye") query = "isle of skye";
-  if (query === "londonderry") query = "derry";
-  if (query === "hull") query = "kingston upon hull";
+  const key = searchKey(text);
+  const query = aliases.get(key) ?? key;
   const named = [...towns, ...state.data.places].find((p) => searchKey(p.name) === query);
   if (named) return chooseLocation(named, request);
   const coordinates = text.match(/^([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*,\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))$/);
@@ -956,6 +968,10 @@ function restoreView() {
 window.addEventListener("popstate", () => {
   if (!state.data || location.pathname !== "/") return;
   modal.close();
+  if (closingPlace) {
+    closingPlace = false;
+    return overviewView();
+  }
   stop();
   if (state.replay) {
     frames = [];
