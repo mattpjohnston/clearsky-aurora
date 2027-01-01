@@ -1,5 +1,17 @@
 import { validateDestination } from "./destination.js";
-import { activity, clearHour, freshness, read, H, darkWindow, nightPeriod, ukOutlook, ukPeak, verdict } from "./sky.js";
+import {
+  activity,
+  clearHour,
+  freshness,
+  read,
+  H,
+  darkWindow,
+  nightPeriod,
+  outlook,
+  ukOutlook,
+  ukPeak,
+  verdict,
+} from "./sky.js";
 import { locations } from "./locations.js";
 import { setup } from "./map.js";
 const el = (id) => document.getElementById(id);
@@ -772,8 +784,13 @@ async function refresh(data) {
   state.data = data;
   best = ukOutlook(data);
   state.pin ??= best.location;
-  if (first && linkedSpot) select(linkedSpot, true);
-  else update();
+  if (first && linkedSpot) {
+    const { hours, noon } = nightPeriod(data.start);
+    const report = outlook(data, [linkedSpot], hours, noon);
+    const spell = report.possible ? report.clear : report.clearest;
+    if (spell) state.h = (spell.time - data.start) / H;
+    select(linkedSpot, true);
+  } else update();
   if (first) {
     for (const node of document.querySelectorAll("[inert]")) node.inert = false;
     if (location.pathname === "/" && location.hash === "#alerts") {

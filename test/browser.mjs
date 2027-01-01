@@ -10,17 +10,17 @@ const port = Number(process.env.E2E_PORT ?? 5182);
 const origin = "http://localhost:" + port;
 
 async function checkReports(browser) {
-  const now = Date.UTC(2026, 11, 28, 22);
+  const now = Date.UTC(2026, 11, 28, 21);
   const places = [
     {
       name: "London",
       lat: 51.51,
       lon: -0.13,
       // At 02:00, 26% low and 3% high cloud round to 25% opacity but exceed the clear limit.
-      cloud: [66, 57, 100, 27, 29, ...Array(44).fill(27)],
-      cloudHigh: [66, 57, 100, 0, 3, ...Array(44).fill(0)],
+      cloud: [80, 66, 57, 100, 27, 29, ...Array(43).fill(27)],
+      cloudHigh: [0, 66, 57, 100, 0, 3, ...Array(43).fill(0)],
       cloudMid: Array(49).fill(0),
-      cloudLow: [0, 0, 0, 27, 26, ...Array(44).fill(27)],
+      cloudLow: [80, 0, 0, 0, 27, 26, ...Array(43).fill(27)],
     },
   ];
   const readings = { places, metUpdated: now - 3 * 3600000 };
@@ -55,20 +55,29 @@ async function checkReports(browser) {
     await page.route(origin + path, (r) => r.fulfill({ contentType: "text/html", body: responses.get(path) }));
     await page.goto(origin + path);
     assert.ok(await page.getByText(/Stale MET Norway.*3h ago/).isVisible());
-    assert.equal(await page.getByText("Cloud opacity", { exact: true }).locator("+ dd").innerText(), "17%");
+    assert.equal(await page.getByText("Cloud opacity", { exact: true }).locator("+ dd").innerText(), "76%");
     clouds = await page.locator("tbody tr td:first-of-type").allTextContents();
-    assert.deepEqual(clouds.slice(0, 5), ["17%", "14%", "25%", "26%", "25%"]);
+    assert.deepEqual(clouds.slice(0, 6), ["76%", "17%", "14%", "25%", "26%", "25%"]);
     const clear = await page.locator("tbody tr.clear td:first-of-type").allTextContents();
     assert.deepEqual(clear, ["17%", "14%", "25%"]);
   }
   const answer = await page.locator(".answer").textContent();
-  assert.match(answer, /Aurora possible in London on 28 Dec 2026.*17%.*NOAA.*22:00 UTC/);
+  assert.match(answer, /Aurora possible in London on 28 Dec 2026.*76%.*NOAA.*21:00 UTC/);
   assert.equal(await page.locator('meta[name="description"]').getAttribute("content"), answer);
+  const viewingTime = await page
+    .getByText(/Clear, dark skies/)
+    .locator("time")
+    .innerText();
+  assert.equal(viewingTime, "28 Dec 23:00 UTC");
   await page.getByRole("link", { name: /London.*map/ }).click();
   await page.locator("#markers button").first().waitFor();
   assert.ok(await page.getByRole("heading", { name: "London", exact: true }).isVisible());
   assert.equal(await page.locator("#target").textContent(), "London");
   const slider = page.getByRole("slider");
+  assert.equal(await page.locator("#verdict").innerText(), "Aurora possible");
+  assert.equal(await slider.getAttribute("aria-valuetext"), viewingTime);
+  assert.ok((await page.getByRole("link", { name: "UK outlook" }).boundingBox()).height >= 48);
+  await slider.press("Home");
   for (const cloud of clouds) {
     assert.equal(await page.locator("#cVal").textContent(), cloud);
     await slider.press("ArrowRight");

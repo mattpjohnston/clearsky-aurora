@@ -710,7 +710,7 @@ input[type="checkbox"] {
   }
   #panel {
     position: relative;
-    padding: var(--sm) var(--right) var(--xs) var(--left);
+    padding: var(--sm) var(--right) 0 var(--left);
     border: 0;
     border-top: var(--hair) solid var(--line);
     border-radius: 0;
@@ -776,6 +776,9 @@ input[type="checkbox"] {
     gap: 0 var(--xs);
     align-items: center;
   }
+  #updates a {
+    min-height: var(--target);
+  }
   #status,
   #archive {
     margin: 0;
@@ -831,9 +834,10 @@ input[type="checkbox"] {
 @media (width < 600px) {
   :root {
     --brand: clamp(1rem, 4.6vw, 1.125rem);
+    --bar: 56px;
     --mark: 24px;
     --body: 0.875rem;
-    --plot: 60px;
+    --plot: 56px;
     --credit: 0.6875rem;
   }
   header,
@@ -1141,7 +1145,7 @@ input[type="checkbox"] {
   }
 
   #timeline {
-    padding-block-start: var(--xs);
+    padding-block: var(--xs);
   }
 
   #legend b {

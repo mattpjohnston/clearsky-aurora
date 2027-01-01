@@ -271,7 +271,7 @@ function report(data: Snapshot, place: Location | undefined, name: string | unde
     : "an unknown time";
   const answer = place && Math.round(now.aurora) === 0 ? "No aurora expected" : result.label;
   const detail = name
-    ? ` in ${name} on ${day.format(start)} ${new Date(start).getUTCFullYear()}, with ${pct(now.cloud)} cloud opacity at ${hour(start)} UTC and a ${pct(now.aurora)} aurora chance in NOAA’s reading at ${sourceTime}.`
+    ? ` ${place?.slug === "isle-of-skye" ? "on" : "in"} ${name} on ${day.format(start)} ${new Date(start).getUTCFullYear()}, with ${pct(now.cloud)} cloud opacity at ${hour(start)} UTC and a ${pct(now.aurora)} aurora chance in NOAA’s reading at ${sourceTime}.`
     : ` on ${day.format(start)}, with ${pct(now.cloud)} cloud opacity over ${pin.name} at ${hour(start)} UTC.`;
 
   const body = (
