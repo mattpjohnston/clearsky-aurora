@@ -5,15 +5,15 @@ import {
   freshness,
   read,
   H,
-  darkWindow,
-  nightPeriod,
-  outlook,
+  placeOutlook,
+  date,
+  time,
+  stamp,
   ukOutlook,
   ukPeak,
   verdict,
 } from "./sky.js";
 import { locations } from "./locations.js";
-import { setup } from "./map.js";
 const el = (id) => document.getElementById(id);
 const paths = {
   target: "M12 2v3m0 14v3M2 12h3m14 0h3M20 12a8 8 0 1 1-16 0 8 8 0 1 1 16 0M14 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0",
@@ -43,14 +43,13 @@ function icon(node, key = node.dataset.icon) {
 for (const item of document.querySelectorAll("[data-icon]")) icon(item);
 const set = (id, text) => (el(id).textContent = text);
 const pct = (x) => Math.round(x) + "%";
-const time = (t) => new Date(t).toISOString().slice(11, 16);
-const date = (t) => new Date(t).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
 const coord = (p) => [p.lat, p.lon].map((n) => n.toFixed(3)).join(",");
-const state = { h: 0, replay: false };
+const state = { h: 0, offset: 0, replay: false };
+const start = () => state.data.start + state.offset * H;
 let render,
   series,
   best,
-  clearHours,
+  tonight,
   saved = [],
   timer;
 try {
@@ -130,10 +129,10 @@ function showStatus() {
     Math.min(hasBz ? bzTime : Infinity, plasma ? wind.windObserved : Infinity),
   );
   const label = frame
-    ? "Recorded " + date(frame.start) + " " + time(frame.start) + " UTC"
+    ? "Recorded " + stamp(frame.start)
     : demo
       ? state.replay
-        ? "Simulated storm preview — live 72h archive unavailable"
+        ? "Simulated storm preview. Live 72h archive unavailable"
         : "Demo data"
       : update;
   set("status", label);
@@ -151,17 +150,27 @@ function measurements(data) {
 }
 function overview(row) {
   const { replay } = state;
-  const clear = !replay && best.clearest;
+  const demo = state.data.mode === "demo";
+  const clear = !replay && !demo && best.clear;
   const frame = currentFrame();
-  set("outlook", replay ? verdict(row) : best.label);
+  set("outlook", demo ? "Live readings unavailable" : replay ? verdict(row) : best.label);
   el("best").hidden = !clear;
   if (clear) {
-    set("bestName", best.clearestPin.name);
-    set("windowTime", date(clear.time) + " " + time(clear.time) + " UTC");
+    set("bestTitle", best.title);
+    set("bestName", best.pin.name);
+    set("windowTime", stamp(clear.time));
   }
-  set("summary", replay ? state.pin.name + " at " + time(row.time) + " UTC" : best.summary);
-  el("overview").querySelector(".metrics").hidden = replay && !frame;
-  if (!replay || frame) measurements(frame ?? state.data);
+  set(
+    "summary",
+    demo
+      ? "This map is a simulated example. Don’t use it to plan a trip."
+      : replay
+        ? state.pin.name + " at " + stamp(row.time)
+        : best.summary,
+  );
+  el("overview").querySelector(".metrics").hidden = demo;
+  el("source").hidden = demo;
+  if (!demo) measurements(frame ?? state.data);
 }
 function updateDetails() {
   const { pin } = state;
@@ -253,15 +262,15 @@ function plot(ctx, width, height, scale) {
   const step =
     [H / 4, H / 2, H, 2 * H, 3 * H, 6 * H, 12 * H, midnight].find((interval) => interval * count >= last - first) ??
     midnight;
-  const weekday = new Intl.DateTimeFormat("en-GB", { weekday: "short", timeZone: "UTC" });
+  const weekday = new Intl.DateTimeFormat("en-GB", { weekday: "short", timeZone: "Europe/London" });
   const ticks = new Set([first]);
   for (let stamp = Math.ceil(first / step) * step; stamp <= last; stamp += step) ticks.add(stamp);
-  for (let stamp = Math.ceil(first / midnight) * midnight; stamp <= last; stamp += midnight) ticks.add(stamp);
+  for (const row of series) if (time(row.time).startsWith("00:00")) ticks.add(row.time);
   let timeEdge = 0;
   let dayEdge = 0;
   for (const stamp of [...ticks].sort((a, b) => a - b)) {
-    const day = (state.replay && stamp === first) || stamp % midnight === 0;
-    const label = stamp === first && !state.replay ? "Now" : time(stamp);
+    const day = (state.replay && stamp === first) || time(stamp).startsWith("00:00");
+    const label = stamp === first && !state.replay && Date.now() < first + H ? "Now" : time(stamp).slice(0, 5);
     const center = Math.round(x(stamp));
     const half = ctx.measureText(label).width / 2;
     ctx.fillStyle = tokenColor("grid");
@@ -340,27 +349,24 @@ function scrub(focus = false) {
   const { replay, h } = state;
   const row = series[h];
   el("hour").value = h;
-  const day = h === 0 && !replay ? "Now" : date(row.time);
-  parts("stamp", day, time(row.time) + " UTC");
-  el("hour").setAttribute("aria-valuetext", day + " " + time(row.time) + " UTC");
+  const day = h === 0 && !replay && Date.now() < row.time + H ? "Now" : date(row.time);
+  parts("stamp", day, time(row.time));
   reading("aVal", Math.round(row.aurora), "%");
   reading("cVal", Math.round(row.cloud), "%");
   reading("mVal", Math.round(row.moon), "%");
   const frame = currentFrame();
   overview(row);
-  const answer = !replay && !clearHours ? "No clear, dark hours" : verdict(row);
-  parts("verdict", ...answer.split(/(?<=, )/));
-  parts("reason", time(row.time) + " UTC", pct(row.aurora) + " aurora", pct(row.cloud) + " cloud");
-  const night = darkWindow(state.pin, nightPeriod(row.time).noon);
-  parts("night", "Full darkness", night ? night.map(time).join(" to ") + " UTC" : "None");
-  set(
-    "pinInfo",
-    state.pin.name +
-      " (" +
-      coord(state.pin) +
-      "). " +
-      (replay ? "" : "Full darkness: " + (night ? night.map(time).join(" to ") + " UTC" : "none") + "."),
+  const demo = state.data.mode === "demo";
+  const hourly = row.dark < 1 ? "Not fully dark" : verdict(row);
+  const answer = demo ? "Live readings unavailable" : replay ? hourly : tonight.label;
+  const readings = [pct(row.aurora) + " aurora", pct(row.cloud) + " cloud"];
+  el("hour").setAttribute(
+    "aria-valuetext",
+    [demo ? "Simulated" : "", day + " " + time(row.time), ...readings, hourly].filter(Boolean).join(", "),
   );
+  if (el("verdict").textContent !== answer) set("verdict", answer);
+  const selected = (row.dark < 1 ? "Not fully dark at " : "") + time(row.time);
+  parts("reason", demo ? "Simulated at " + time(row.time) : selected, ...readings);
   chart();
   const layers = [row.low, row.mid, row.high];
   el("cloudLayers").hidden = !layers.every(Number.isFinite);
@@ -372,7 +378,12 @@ function scrub(focus = false) {
       ? { data: frame, h: 0, replay: false, pin: state.pin }
       : replay
         ? { ...state, h: h - 72 }
-        : { ...state, bestPin: best.clearestPin },
+        : {
+            ...state,
+            h: h + state.offset,
+            bestPin: best.pin,
+            bestLabel: best.marker,
+          },
     focus,
   );
 }
@@ -381,8 +392,13 @@ function update(focus = false) {
   series =
     replay && frames.length
       ? frames.map((frame) => read(frame, pin.lat, pin.lon, 0, false))
-      : Array.from({ length: replay ? 73 : 49 }, (_, i) => read(data, pin.lat, pin.lon, i - (replay ? 72 : 0), replay));
-  clearHours = !replay && series.some((row) => row.time < data.start + 48 * H && clearHour(row));
+      : Array.from({ length: replay ? 73 : 49 - state.offset }, (_, i) =>
+          read(data, pin.lat, pin.lon, replay ? i - 72 : i + state.offset, replay),
+        );
+  tonight = placeOutlook(data, pin, start());
+  const darkness = tonight.night ? tonight.night.map(time).join(" to ") : "None";
+  parts("night", "Full darkness tonight", darkness);
+  set("pinInfo", pin.name + " (" + coord(pin) + "). " + (replay ? "" : "Full darkness " + darkness + "."));
   el("hour").max = series.length - 1;
   el("hour").disabled = el("play").disabled = series.length === 1;
   el("hour").ariaLabel = currentFrame() ? "Archived frame" : "Hour";
@@ -403,33 +419,71 @@ function update(focus = false) {
   updateDetails();
   scrub(focus);
 }
-function select(pin, focus = false) {
+let opener;
+function writeView(push = false) {
+  if (location.pathname !== "/") return;
+  const url = new URL("/", location.origin);
+  if (!el("details").hidden) {
+    const { lat, lon, name } = state.pin;
+    const spot = locations.find((place) => place.lat === lat && place.lon === lon && place.name === name);
+    if (spot) url.searchParams.set("spot", spot.slug);
+    // A postcode or GPS fix belongs in the fragment so it never reaches the server.
+    else url.hash = new URLSearchParams({ lat, lon, name });
+  }
+  if (!state.replay && state.h) url.searchParams.set("hour", series[state.h].time);
+  if (location.href !== url.href) history[push ? "pushState" : "replaceState"](null, "", url);
+}
+function select(pin, focus = false, push = true) {
   if (!inForecastArea(pin.lat, pin.lon)) {
     open("Outside the forecast area");
     set("message", "Choose a location in the UK, Ireland, Iceland or Scandinavia.");
     return;
   }
   modal.close();
+  if (push) opener = document.activeElement;
   state.pin = pin;
   el("overview").hidden = true;
   el("details").hidden = false;
   update(focus || innerWidth < 840);
-  el("back").focus({ preventScroll: true });
+  writeView(push);
+  el("place").focus({ preventScroll: true });
+  if (push && el("verdict").getBoundingClientRect().bottom > innerHeight)
+    el("details").scrollIntoView({ block: "nearest" });
 }
 el("target").onclick = () => select(state.pin, true);
 function chooseSpell() {
   stop();
-  state.h = (best.clearest.time - state.data.start) / H;
-  select(best.clearestPin, true);
+  state.h = (best.clear.time - start()) / H;
+  select(best.pin, true);
 }
 el("best").onclick = chooseSpell;
-el("back").onclick = () => {
+function overviewView() {
   el("details").hidden = true;
   el("overview").hidden = false;
-  el("locate").focus({ preventScroll: true });
-};
+  state.pin = best.location;
+  update();
+  writeView();
+  const marker = [...el("markers").querySelectorAll("button")].find((b) => b.textContent === opener?.textContent);
+  const target = opener?.isConnected && opener.matches("button") ? opener : marker;
+  (target ?? el("locate")).focus();
+  opener = null;
+}
+el("back").onclick = overviewView;
 
-const towns = [...locations, { name: "Newcastle", lat: 54.97, lon: -1.61 }];
+const towns = [
+  ...locations,
+  { name: "Newcastle", lat: 54.97, lon: -1.61 },
+  { name: "Birmingham", lat: 52.48, lon: -1.9 },
+  { name: "Liverpool", lat: 53.41, lon: -2.98 },
+  { name: "Leeds", lat: 53.8, lon: -1.55 },
+  { name: "Bristol", lat: 51.45, lon: -2.59 },
+  { name: "Durham", lat: 54.78, lon: -1.58 },
+  { name: "Derry", lat: 55, lon: -7.32 },
+  { name: "Omagh", lat: 54.6, lon: -7.3 },
+  { name: "Newry", lat: 54.18, lon: -6.34 },
+  { name: "Lisburn", lat: 54.51, lon: -6.04 },
+  { name: "Armagh", lat: 54.35, lon: -6.65 },
+];
 const searchKey = (name) =>
   name
     .toLowerCase()
@@ -494,8 +548,10 @@ el("postcode").onsubmit = async (e) => {
   e.preventDefault();
   const request = ++lookup;
   const text = el("code").value.trim();
-  const query = searchKey(text);
-  const named = [...saved, ...state.data.places, ...towns].find((p) => searchKey(p.name) === query);
+  let query = searchKey(text);
+  if (query === "skye") query = "isle of skye";
+  if (query === "londonderry") query = "derry";
+  const named = [...saved, ...towns, ...state.data.places].find((p) => searchKey(p.name) === query);
   if (named) return chooseLocation(named, request);
   const coordinates = text.match(/^([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*,\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))$/);
   if (coordinates) {
@@ -503,29 +559,32 @@ el("postcode").onsubmit = async (e) => {
     const lon = Number(coordinates[2]);
     return chooseLocation({ lat, lon, name: "Dropped pin" }, request);
   }
-  const postcode = text.toUpperCase().match(/^(GIR|[A-Z]{1,2}\d[A-Z\d]?)\s*(\d[A-Z]{2})$/);
-  if (!postcode) {
-    searchMessage("Place not found. Try a nearby town, a UK postcode or coordinates.", true);
-    return;
-  }
-  const name = postcode[1] + " " + postcode[2];
-  searchMessage("Looking up postcode…");
+  const postcode = text.toUpperCase().match(/^(GIR|[A-Z]{1,2}\d[A-Z\d]?)(?:\s*(\d[A-Z]{2}))?$/);
+  const missing = postcode
+    ? "Postcode not found. Check it and try again."
+    : "Place not found. Try a UK postcode or coordinates.";
+  if (!postcode && !/^\p{L}[\p{L} .'’-]{1,79}$/u.test(text)) return searchMessage(missing, true);
+  const name = postcode ? postcode.slice(1).filter(Boolean).join(" ") : text;
+  const path = postcode ? (postcode[2] ? "postcodes/" : "outcodes/") : "places?q=";
+  searchMessage(postcode ? "Looking up postcode…" : "Looking up place…");
   try {
-    const response = await fetch("https://api.postcodes.io/postcodes/" + encodeURIComponent(name), {
+    const response = await fetch("https://api.postcodes.io/" + path + encodeURIComponent(name), {
       signal: AbortSignal.timeout(5000),
     });
     if (request !== lookup || !modal.open || el("search").hidden) return;
-    if (response.status === 404) {
-      searchMessage("Postcode not found. Check it and try again.", true);
-      return;
-    }
+    if (response.status === 404) return searchMessage(missing, true);
     if (!response.ok) throw Error();
     const { result } = await response.json();
-    if (!Number.isFinite(result?.latitude) || !Number.isFinite(result?.longitude)) throw Error();
-    chooseLocation({ name, lat: result.latitude, lon: result.longitude }, request);
+    if (request !== lookup) return;
+    const match = postcode ? result : result.find((p) => [p.name_1, p.name_2].some((n) => n && searchKey(n) === query));
+    if (!match) return searchMessage(missing, true);
+    if (!Number.isFinite(match.latitude) || !Number.isFinite(match.longitude)) throw Error();
+    chooseLocation({ name: postcode ? name : match.name_1, lat: match.latitude, lon: match.longitude }, request);
   } catch {
     if (request === lookup && modal.open && !el("search").hidden)
-      searchMessage("Postcode lookup unavailable. Try a place or coordinates.");
+      searchMessage(
+        (postcode ? "Postcode" : "Place") + " lookup unavailable. Try coordinates or select a point on the map.",
+      );
   }
 };
 function store() {
@@ -547,6 +606,8 @@ el("save").onclick = () => {
   } else return el("alerts").click();
   store();
 };
+el("plan").onchange = () =>
+  set("pay", el("plan").value === "season_pass" ? "Continue to pay £9" : "Continue to pay £5 per month");
 el("alerts").onclick = () => {
   open("Clear-sky alerts", "payment");
   el("pins").replaceChildren();
@@ -619,23 +680,44 @@ el("export").onclick = () => {
   const ctx = canvas.getContext("2d");
   ctx.fillStyle = tokenColor("surface");
   ctx.fillRect(0, 0, 3840, 2160);
+  const frame = currentFrame();
+  const data = frame ?? state.data;
+  const demo = data.mode === "demo";
+  const now = Date.now();
+  const absolute = (t) =>
+    Number.isFinite(t) ? new Date(t).toISOString().slice(0, 16).replace("T", " ") + " UTC" : "time unknown";
+  const status = freshness(data, now);
+  const warning = !frame && status.stale;
   ctx.fillStyle = tokenColor("primary");
   ctx.font = "96px Instrument Sans";
-  ctx.fillText("ClearSky Aurora   /   " + el("status").textContent, 200, 260, 3440);
+  ctx.fillText("ClearSky Aurora", 200, 160);
+  ctx.fillStyle = tokenColor(demo || warning ? "warning" : "text");
+  ctx.font = "76px Instrument Sans";
+  ctx.fillText(
+    demo
+      ? "SIMULATED   /   Live readings unavailable"
+      : (frame ? "Recorded observations" : status.label) + "    /    Exported " + absolute(now),
+    200,
+    292,
+    3440,
+  );
   ctx.fillStyle = tokenColor("text");
   ctx.font = "bold 175px Instrument Sans";
   ctx.fillText(state.pin.name, 200, 550, 3350);
   ctx.font = "76px Paper Mono";
   const row = series[+el("hour").value];
   const rows = [
-    coord(state.pin) + "    " + new Date(row.time).toISOString().slice(0, 16).replace("T", " ") + " UTC",
+    coord(state.pin) + "    " + stamp(row.time) + (row.dark < 1 ? "    Not fully dark" : ""),
     "",
     currentFrame() ? el("archive").textContent : Array.from(el("night").children, (s) => s.textContent).join("  "),
-    el("verdict").textContent,
+    (frame || demo ? "" : "Tonight    ") + el("verdict").textContent,
   ];
   rows.forEach((line, i) => ctx.fillText(line, 200, 740 + i * 155, 3430));
   for (const [i, key] of ["Aurora", "Cloud", "Moon"].entries()) {
-    ctx.fillStyle = key === "Aurora" && !Math.round(row.aurora) ? tokenColor("text") : chartColors()[key.toLowerCase()];
+    ctx.fillStyle =
+      key === "Aurora" && (demo || warning || !Math.round(row.aurora))
+        ? tokenColor("text")
+        : chartColors()[key.toLowerCase()];
     ctx.fillText(key + " " + pct(row[key.toLowerCase()]), 200 + i * 1100, 895);
   }
   ctx.save();
@@ -644,20 +726,23 @@ el("export").onclick = () => {
   ctx.restore();
   ctx.fillStyle = tokenColor("text");
   ctx.font = "54px Instrument Sans";
-  ctx.fillText(
-    el("replay").ariaPressed === "true"
-      ? currentFrame()
-        ? "Recorded observations"
-        : "Simulated 72h replay"
-      : "48h outlook. Aurora shown at its latest reading, not forecast.   " +
-          date(series[0].time) +
-          " " +
-          time(series[0].time) +
-          " UTC",
-    200,
-    1900,
-  );
-  ctx.fillText(Array.from(el("source").children, (s) => s.textContent).join("    "), 200, 2030);
+  if (demo) {
+    ctx.fillStyle = tokenColor("warning");
+    ctx.fillText("SIMULATED   /   Example readings only. Don’t use this card to plan a trip.", 200, 1900);
+  } else {
+    const note = frame ? "Archive" : "One aurora reading for all hours";
+    ctx.fillText(
+      note +
+        "    /    NOAA " +
+        absolute(Date.parse(data.observed)) +
+        "    /    MET Norway " +
+        absolute(data.metUpdated),
+      200,
+      1900,
+      3440,
+    );
+    ctx.fillText(Array.from(el("source").children, (s) => s.textContent).join("    "), 200, 2030);
+  }
   const a = document.createElement("a");
   a.download = "ClearSky-Aurora.png";
   a.href = canvas.toDataURL();
@@ -672,6 +757,7 @@ function stop() {
 }
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) stop();
+  else updateClock();
 });
 el("play").onclick = () => {
   if (timer) return stop();
@@ -681,12 +767,14 @@ el("play").onclick = () => {
   timer = setInterval(() => {
     state.h = (state.h + 1) % series.length;
     scrub();
+    if (!state.replay) writeView();
   }, 680);
 };
 el("hour").oninput = () => {
   stop();
   state.h = +el("hour").value;
   scrub();
+  writeView();
 };
 function archiveMessage(message) {
   el("archive").hidden = !message;
@@ -706,6 +794,7 @@ el("forecast").onclick = () => {
   frames = [];
   archiveMessage("");
   switchView(false);
+  writeView();
 };
 el("replay").onclick = async () => {
   if (state.replay) return;
@@ -754,55 +843,96 @@ const get = async (path) => {
   if (!res.ok) throw Error();
   return res.json();
 };
-const ready = setup((pin) => {
-  if (!state.replay && pin.lat === best?.clearestPin?.lat && pin.lon === best.clearestPin.lon) chooseSpell();
-  else select(pin);
-}).catch(() => null);
-const slug = location.pathname === "/" && new URLSearchParams(location.search).get("spot");
-const linkedSpot = locations.find((place) => place.slug === slug);
+function restoreView() {
+  const alerts = location.hash === "#alerts";
+  const params = new URLSearchParams(location.search);
+  const slug = params.get("spot") ?? params.get("place");
+  const point = new URLSearchParams(location.hash.slice(1));
+  const lat = Number(point.get("lat")?.trim() || NaN);
+  const lon = Number(point.get("lon")?.trim() || NaN);
+  const pin =
+    slug != null
+      ? locations.find((p) => p.slug === slug.toLowerCase())
+      : inForecastArea(lat, lon)
+        ? { lat, lon, name: point.get("name")?.slice(0, 80) || "Dropped pin" }
+        : null;
+  const hour = Number(params.get("hour") ?? "0");
+  const h = hour > 48 ? (hour - start()) / H : hour;
+  const valid = Number.isInteger(h) && h >= 0 && h <= 48 - state.offset;
+  state.h = valid ? h : 0;
+  if (pin) select(pin, true, false);
+  else if (!el("details").hidden) overviewView();
+  else {
+    update();
+    if (valid && h && !slug) writeView();
+  }
+  if (!pin && (slug != null || point.has("lat") || point.has("lon"))) {
+    el("locate").click();
+    el("code").value = slug ?? "";
+    searchMessage("We don’t know that place. Try a town, UK postcode or coordinates.", true);
+    el("code").focus();
+  } else if (!valid) {
+    open("Hour unavailable");
+    set("message", "That hour is outside this outlook. The map shows the current hour.");
+  } else if (alerts) {
+    el("alerts").focus();
+    el("alerts").click();
+  }
+}
+window.addEventListener("popstate", () => {
+  if (!state.data || location.pathname !== "/") return;
+  modal.close();
+  stop();
+  if (state.replay) {
+    frames = [];
+    archiveMessage("");
+    switchView(false);
+  }
+  restoreView();
+});
+function updateForecast(data) {
+  const first = !state.data;
+  const selected = !first && !state.replay && state.h ? series[state.h].time : null;
+  state.data = data;
+  state.offset = Math.max(0, Math.min(48, Math.floor((Date.now() - data.start) / H)));
+  best = data.mode === "demo" ? { location: locations[0] } : ukOutlook(data, start());
+  if (el("details").hidden) state.pin = best.location;
+  if (!state.replay) state.h = selected ? Math.max(0, Math.min(48 - state.offset, (selected - start()) / H)) : 0;
+  if (first) {
+    for (const node of document.querySelectorAll("[inert]")) if (node.id !== "stage" || render) node.inert = false;
+    if (location.pathname === "/") return restoreView();
+  }
+  update();
+  if (selected) writeView();
+}
 async function refresh(data) {
+  el("retryGrid").disabled = true;
   try {
     data ??= await get("grid");
   } catch {
     if (!state.data) data = await get("demo").catch(() => null);
   }
+  el("retryGrid").disabled = false;
+  el("retryGrid").hidden = !!(data || state.data);
   if (!data && !state.data) {
-    if (modal.open) return;
-    open("Map unavailable");
-    set("message", "Check your connection and reload the page.");
+    set("status", "Live readings unavailable");
+    el("status").classList.add("exception");
+    set("summary", "Check your connection. We’ll try again in five minutes.");
     return;
   }
   if (state.data && (!data || (data.mode === "demo" && state.data.mode !== "demo"))) {
     if (state.data.mode === "live") state.data.mode = "stale";
-    showStatus();
+    updateForecast(state.data);
     return;
   }
-  if (state.replay && state.data.mode === "demo" && data.mode === "live") {
-    el("forecast").click();
-  }
-  const first = !state.data;
-  state.data = data;
-  best = ukOutlook(data);
-  state.pin ??= best.location;
-  if (first && linkedSpot) {
-    const { hours, noon } = nightPeriod(data.start);
-    const report = outlook(data, [linkedSpot], hours, noon);
-    const spell = report.possible ? report.clear : report.clearest;
-    if (spell) state.h = (spell.time - data.start) / H;
-    select(linkedSpot, true);
-  } else update();
-  if (first) {
-    for (const node of document.querySelectorAll("[inert]")) node.inert = false;
-    if (location.pathname === "/" && location.hash === "#alerts") {
-      el("alerts").focus();
-      el("alerts").click();
-    }
-  }
+  if (state.replay && state.data.mode === "demo" && data.mode === "live") el("forecast").click();
+  updateForecast(data);
   if (data.mode === "live") {
     magnetic = await get("bz").catch(() => null);
     showStatus();
   }
 }
+el("retryGrid").onclick = () => refresh();
 function checkoutReturn() {
   if (location.pathname === "/checkout/cancel") {
     history.replaceState(null, "", "/");
@@ -884,15 +1014,28 @@ function checkoutReturn() {
 }
 checkoutReturn();
 const snapshot = el("snapshot");
-const loading = refresh(snapshot && JSON.parse(snapshot.textContent));
-render = await ready;
-if (render && state.data) scrub(!!linkedSpot);
-await loading;
-if (!render && !modal.open) {
-  open("Map unavailable");
-  set("message", "Reload to try again. You can still choose a location and check its forecast.");
-}
+void refresh(snapshot && JSON.parse(snapshot.textContent));
+import("./map.js")
+  .then(({ setup }) =>
+    setup((pin) => {
+      if (!state.replay && pin.lat === best?.pin?.lat && pin.lon === best.pin.lon) chooseSpell();
+      else select(pin);
+    }),
+  )
+  .then((draw) => {
+    render = draw;
+    if (state.data) {
+      el("stage").inert = false;
+      scrub(!el("details").hidden);
+    }
+  })
+  .catch(() => {
+    el("loadError").hidden = false;
+  });
 setInterval(refresh, 300000);
-setInterval(() => {
-  if (state.data) showStatus();
-}, 60000);
+function updateClock() {
+  if (!state.data) return;
+  if (Date.now() >= start() + H) updateForecast(state.data);
+  else showStatus();
+}
+setInterval(updateClock, 60000);

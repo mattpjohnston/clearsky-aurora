@@ -17,9 +17,9 @@
   <section id="panel">
     <div id="details" hidden>
       <button id="back" data-icon="back" aria-label="Overview"><span>Overview</span></button>
-      <h2 id="place"></h2>
+      <h2 id="place" tabindex="-1" aria-describedby="verdict reason night"></h2>
       <span id="coords"></span>
-      <strong id="verdict"></strong>
+      <strong id="verdict" aria-live="polite"></strong>
       <p id="reason"></p>
       <div id="cloudLayers" hidden></div>
       <div id="night"></div>
@@ -39,7 +39,7 @@
       </div>
       <button id="target" data-icon="pin" aria-label="Selected place"></button>
       <div class="readings">
-        <output id="stamp" for="hour"><span>Now</span><span>— UTC</span></output>
+        <output id="stamp" for="hour"><span>Now</span><span>—</span></output>
         <div id="legend">
           <span>Aurora <b id="aVal">—</b></span>
           <span>Cloud <b id="cVal">—</b></span>
@@ -81,17 +81,21 @@
       <button class="primary">Find</button>
       <p id="searchMessage" role="status"></p>
     </form>
-    <p>Postcode searches go to Postcodes.io.</p>
+    <p>We send postcodes and unlisted place names to Postcodes.io.</p>
     <div id="spots"></div>
   </div>
   <form id="payment" hidden>
-    <p>Alert me only when skies are clear and the sun is at least 18° below the horizon.</p>
+    <p class="warning">
+      Notification delivery is not yet available. Checkout gives you a private link to your plan. You won't receive
+      alerts.
+    </p>
+    <p>Set limits for clear skies when the sun is at least 18° below the horizon.</p>
     <fieldset>
       <legend>Up to five saved pins</legend>
       <div id="pins"></div>
     </fieldset>
     <label>Minimum aurora probability (%)<input type="number" id="min" value="30" min="1" max="100" required /></label>
-    <label>Maximum cloud cover (%)<input type="number" id="max" min="0" max="25" value="25" required /></label>
+    <label>Maximum cloud opacity (%)<input type="number" id="max" min="0" max="25" value="25" required /></label>
     <label
       >Alert channel<select id="channel">
         <option>Email</option>
@@ -106,15 +110,12 @@
     /></label>
     <label
       >Plan<select id="plan">
-        <option value="season_pass">Winter pass through 30 April 2027 for £9</option>
-        <option value="monthly_alerts">Monthly alerts for £5/month</option>
+        <option value="season_pass">£9 winter pass to 30 April 2027</option>
+        <option value="monthly_alerts">£5 per month</option>
       </select></label
     >
-    <p>
-      Stripe receives your destination, coordinates and alert settings. Checkout grants access to your plan.
-      Notification delivery is not yet available.
-    </p>
-    <button class="primary" id="pay">Continue to checkout</button>
+    <p>Stripe receives your destination, coordinates and alert settings.</p>
+    <button class="primary" id="pay">Continue to pay £9</button>
   </form>
   <div id="access" hidden>
     <div id="confirmed" hidden>
@@ -155,7 +156,8 @@
     </p>
     <p>
       We multiply aurora probability by clear sky fraction and darkness. Moon illumination is shown separately. We
-      estimate cloud cover between forecast sites. UK peak covers sampled UK locations.
+      estimate cloud opacity between forecast sites. UK peak covers sampled UK locations. We call the aurora possible at
+      10% or more during a clear, fully dark hour.
     </p>
     <p>
       For later hours we hold the latest aurora grid constant. Replay steps through recorded frames. Breaks in the lines
@@ -163,8 +165,8 @@
       opaque, mid cloud as 65% and high cloud as 25%. Where layers are missing we use total cover.
     </p>
     <p>
-      The update time reflects the oldest reading. Times are UTC. Drag to pan or select a point for its viewing
-      conditions. Saved pins stay in this browser.
+      We show UK time (GMT or BST). Each source shows the age of its oldest reading. Drag sideways to pan or select a
+      point for its viewing conditions. Saved pins stay in this browser.
     </p>
     <p>Coastlines and terrain by Natural Earth.</p>
     <a href="mailto:support@clearsky-aurora.uk">support@clearsky-aurora.uk</a>

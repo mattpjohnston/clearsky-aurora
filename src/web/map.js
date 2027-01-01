@@ -282,6 +282,7 @@ export async function setup(select) {
     replay,
     pin,
     bestPin,
+    bestLabel,
     frame = 0,
     coast,
     paint;
@@ -399,7 +400,7 @@ export async function setup(select) {
     ctx.stroke();
     if (!ctx.isContextLost?.()) landPainted = landVersion;
   }
-  function label(name, lat, lon, spot, active, west) {
+  function label(name, lat, lon, spot, active, west, above = false) {
     const item = document.createElement(spot ? "button" : "span");
     if (spot) {
       const caption = document.createElement("b");
@@ -411,6 +412,7 @@ export async function setup(select) {
     if (spot) {
       item.classList.toggle("west", west);
       item.classList.toggle("active", active);
+      item.classList.toggle("above", above);
       item.onclick = () => select(spot);
     }
     markers.append(item);
@@ -444,13 +446,15 @@ export async function setup(select) {
         ["Donegal", "Snowdonia", "Orkney", "Abisko", "Brecon Beacons", "Lewis"].includes(spot.name);
       return (
         fits(label(name, spot.lat, spot.lon, spot, active, west)) ||
-        fits(label(name, spot.lat, spot.lon, spot, active, !west))
+        fits(label(name, spot.lat, spot.lon, spot, active, !west)) ||
+        (active && fits(label(name, spot.lat, spot.lon, spot, active, false, true)))
       );
     }
     const samePlace = (a, b) => a && b && a.lat === b.lat && a.lon === b.lon;
     markers.replaceChildren();
-    atSpot(pin, samePlace(pin, bestPin) ? pin.name + " (clearest)" : pin.name, true);
-    if (bestPin && !samePlace(bestPin, pin)) atSpot(bestPin, bestPin.name + " (clearest)", true);
+    const highlighted = bestPin && bestPin.name + ",\n" + bestLabel;
+    atSpot(pin, samePlace(pin, bestPin) ? highlighted : pin.name, true);
+    if (bestPin && !samePlace(bestPin, pin)) atSpot(bestPin, highlighted, true);
     if (el("labels").checked)
       for (const i of [0, 1, 2, 8, 9, 10, 11, 4, 6, 7, 5, 3]) {
         const spot = data.places[i];
@@ -510,32 +514,64 @@ export async function setup(select) {
     if (layers.air && data) airVersion++;
     schedule();
   }
-  let drag;
+  function zoomBy(factor, x = 0, y = 0) {
+    const next = factor ? clamp(zoom * factor, 0.75, 5) : 1;
+    dx = factor ? x + ((dx - x) * next) / zoom : 0;
+    dy = factor ? y + ((dy - y) * next) / zoom : 0;
+    zoom = next;
+    invalidate();
+  }
+  const pointers = new Map();
+  let drag, pinch;
+  function distance() {
+    const [a, b] = pointers.values();
+    return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+  }
   map.onpointerdown = (e) => {
-    if (e.target.closest("button")) return;
+    if (e.target.closest("button") || pointers.size >= 2) return;
     map.setPointerCapture(e.pointerId);
-    drag = [e.clientX, e.clientY, dx, dy];
+    pointers.set(e.pointerId, e);
+    if (pointers.size === 1) {
+      drag = [e.clientX, e.clientY, dx, dy];
+      return;
+    }
+    drag = null;
+    map.style.transform = "";
+    pinch = distance();
   };
   map.onpointermove = (e) => {
+    if (!pointers.has(e.pointerId)) return;
+    pointers.set(e.pointerId, e);
+    if (pointers.size === 2) {
+      const [a, b] = pointers.values();
+      const bounds = map.getBoundingClientRect();
+      const span = distance();
+      if (pinch && span)
+        zoomBy(
+          span / pinch,
+          (a.clientX + b.clientX) / 2 - bounds.left - w * (w < 840 ? 0.6 : 0.62),
+          (a.clientY + b.clientY) / 2 - bounds.top - height * 0.51,
+        );
+      pinch = span;
+      return;
+    }
     if (!drag) return;
     dx = clamp(drag[2] + e.clientX - drag[0], -30 * scale, 28 * scale);
-    dy = clamp(drag[3] + e.clientY - drag[1], -24 * scale, 29 * scale);
+    if (e.pointerType !== "touch") dy = clamp(drag[3] + e.clientY - drag[1], -24 * scale, 29 * scale);
     map.style.transform = "translate(" + (dx - drag[2]) + "px," + (dy - drag[3]) + "px)";
   };
-  map.onpointerup = (e) => {
-    if (!drag) return;
+  map.onpointerup = map.onpointercancel = (e) => {
+    if (!pointers.delete(e.pointerId) || !drag) return;
     map.style.transform = "";
-    invalidate();
-    if (Math.hypot(e.clientX - drag[0], e.clientY - drag[1]) < 5) {
+    if (e.type === "pointercancel") {
+      dx = drag[2];
+      dy = drag[3];
+    } else if (Math.hypot(e.clientX - drag[0], e.clientY - drag[1]) < 5) {
       const bounds = map.getBoundingClientRect();
       const [lat, lon] = at(e.clientX - bounds.left, e.clientY - bounds.top);
       select({ lat, lon, name: "Dropped pin" });
     }
     drag = null;
-  };
-  map.onpointercancel = () => {
-    drag = null;
-    map.style.transform = "";
     invalidate();
   };
   for (const [id, factor] of [
@@ -543,13 +579,7 @@ export async function setup(select) {
     ["minus", 1 / 1.32],
     ["reset", 0],
   ])
-    el(id).onclick = () => {
-      const next = factor ? clamp(zoom * factor, 0.75, 5) : 1;
-      dx = factor ? (dx * next) / zoom : 0;
-      dy = factor ? (dy * next) / zoom : 0;
-      zoom = next;
-      invalidate();
-    };
+    el(id).onclick = () => zoomBy(factor);
   el("options").onchange = () => invalidate({ land: false, markers: true, air: true });
   new ResizeObserver(() => {
     if (w !== map.clientWidth || height !== map.clientHeight) invalidate();
@@ -558,8 +588,12 @@ export async function setup(select) {
   sync();
   return (state, focus = false) => {
     const moved =
-      pin !== state.pin || bestPin?.lat !== state.bestPin?.lat || bestPin?.lon !== state.bestPin?.lon || focus;
-    ({ data, h, replay, pin, bestPin } = state);
+      pin !== state.pin ||
+      bestPin?.lat !== state.bestPin?.lat ||
+      bestPin?.lon !== state.bestPin?.lon ||
+      bestLabel !== state.bestLabel ||
+      focus;
+    ({ data, h, replay, pin, bestPin, bestLabel } = state);
     const resized = w !== map.clientWidth || height !== map.clientHeight;
     if (resized || !w || !height) {
       layout();

@@ -42,6 +42,9 @@ await test("the map and checkout returns serve working entry points", async () =
     const page = await (await get(path)).text();
     assert.match(page, /src="\/app.js"/);
     assert.match(page, /MET Norway/);
+    assert.doesNotMatch(page, /cloud cover/i);
+    assert.match(page, /Maximum cloud opacity/);
+    assert.match(page, /estimate cloud opacity between forecast sites/);
   }
   for (const path of ["/app.js", "/map.js", "/sky.js", "/destination.js", "/style.css", "/coast.json"]) {
     const res = await get(path);
@@ -783,4 +786,90 @@ await test("server pages expose real observations, links and structured data wit
   assert.match(outage, /Live readings are unavailable/);
   assert.doesNotMatch(outage, /<dd>|<tbody>/);
   assert.equal((await get("/tonight/missing")).status, 404);
+});
+
+await test("UK recommendation follows a clear aurora chance even when London has less cloud", async (t) => {
+  t.mock.method(Date, "now", () => start);
+  const readings = {
+    field: Array(3159).fill(0),
+    places: [
+      { name: "London", lat: 51.51, lon: -0.13, cloud: Array(49).fill(2) },
+      { name: "Orkney", lat: 59, lon: -3.1, cloud: Array(49).fill(15) },
+    ],
+  };
+  readings.field[(59 - 40) * 81 + 32] = 40;
+  const page = async (path) => (await report(path, "GET", "live", readings)).text();
+  const html = await page("/");
+  assert.match(html, /id="summary">[^<]*Orkney[^<]*22:00 GMT/);
+  assert.match(html, /Best chance tonight<.+id="bestName">Orkney</);
+  assert.match(await page(hub), /Best chance tonight[^<]*Orkney.+href="\/\?spot=orkney&amp;hour=1798495200000"/);
+  readings.field.fill(1);
+  for (const path of ["/", hub, "/tonight/london"]) {
+    const quiet = await page(path);
+    assert.match(quiet, /Aurora unlikely/);
+    assert.doesNotMatch(quiet, /Aurora possible/);
+  }
+  assert.match(await page("/"), /Clearest dark spell<.+id="bestName">London</);
+});
+
+await test("UK clocks distinguish both 01:00 hours, with UTC reserved for sources", async (t) => {
+  t.mock.method(Date, "now", () => Date.UTC(2027, 9, 31));
+  const html = await (await report("/tonight/london")).text();
+  assert.match(html, /01:00 BST.+01:00 GMT/);
+  assert.match(html, /2027-10-31 00:00:00 UTC/);
+});
+
+await test("four-hour cloud data is normal. Status reports each source and warns at six hours", async (t) => {
+  t.mock.method(Date, "now", () => start);
+  for (const path of ["/", hub]) {
+    const html = await (await report(path, "GET", "live", { metUpdated: start - 4 * H })).text();
+    assert.match(html, /NOAA 1m ago.+MET Norway 4h ago/);
+    assert.doesNotMatch(html, /Stale/);
+    assert.match(
+      await (await report(path, "GET", "live", { metUpdated: start - 6 * H })).text(),
+      /Stale MET Norway 6h ago/,
+    );
+  }
+});
+
+await test("reports redirect to their canonical path and missing pages offer a list and a map", async () => {
+  for (const [path, target] of [
+    ["/tonight/London/", "/tonight/london"],
+    [hub + "/", hub],
+  ]) {
+    const response = await get(path);
+    assert.equal(response.status, 308);
+    assert.equal(new URL(response.headers.get("location"), origin).pathname, target);
+  }
+  for (const path of ["/tonight", "/tonight/missing", "/unknown"]) {
+    const response = await get(path);
+    assert.equal(response.status, 404);
+    assert.match(response.headers.get("content-type"), /text\/html/);
+    const html = await response.text();
+    assert.match(html, /<title>Page not found .+ClearSky Aurora/);
+    assert.match(html, /name="robots" content="noindex"/);
+    assert.match(html, /href="\/tonight\/london"/);
+    assert.match(html, /href="\/"/);
+    const head = await report(path, "HEAD");
+    assert.equal(head.status, 404);
+    assert.equal(await head.text(), "");
+  }
+});
+
+await test("a past darkness window is not described as a night with no darkness", async (t) => {
+  t.mock.method(Date, "now", () => Date.UTC(2027, 0, 1, 6));
+  const html = await (await report("/tonight/lofoten")).text();
+  assert.match(html, /Full darkness has ended/);
+  assert.match(html, /16:35 GMT to 05:45 GMT/);
+});
+
+await test("a qualifying aurora chance wins even if a single-digit chance has less cloud", () => {
+  const data = forecast(9, 0);
+  const north = { lat: 59, lon: -3, cloud: Array(49).fill(24) };
+  data.places.push(north);
+  assert.equal(outlook(data, data.places).label, "Aurora unlikely");
+  data.field[(59 - 40) * 81 + 32] = 10;
+  const result = outlook(data, data.places);
+  assert.equal(result.label, "Aurora possible");
+  assert.equal(result.pin, north);
 });

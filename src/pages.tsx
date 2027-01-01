@@ -5,11 +5,13 @@ import { locations, type Location } from "./web/locations.js";
 import {
   activity,
   clearHour,
-  darkWindow,
   freshness,
   H,
   nightPeriod,
-  outlook,
+  placeOutlook,
+  date,
+  time,
+  stamp,
   read,
   ukPlaces,
   ukOutlook,
@@ -56,12 +58,12 @@ function Layout({
   description,
   children,
 }: {
-  path: string;
+  path: string | null;
   title: string;
   description: string;
   children: Child;
 }) {
-  const url = origin + path;
+  const url = origin + (path ?? "");
   const image = origin + "/og.png";
   const map = path === "/";
   const crumbs = [{ name: brand, item: origin + "/" }];
@@ -102,11 +104,11 @@ function Layout({
         <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
         <title>{title}</title>
         <meta name="description" content={description} />
-        <link rel="canonical" href={url} />
+        {path ? <link rel="canonical" href={url} /> : <meta name="robots" content="noindex" />}
         <meta property="og:title" content={title} />
         <meta property="og:description" content={description} />
         <meta property="og:type" content="website" />
-        <meta property="og:url" content={url} />
+        {path && <meta property="og:url" content={url} />}
         <meta property="og:image" content={image} />
         <meta property="og:image:width" content="1200" />
         <meta property="og:image:height" content="630" />
@@ -124,8 +126,15 @@ function Layout({
           <link rel="preload" as="font" type="font/woff2" href={"/fonts/" + face + ".woff2"} crossorigin="anonymous" />
         ))}
         <link rel="stylesheet" href="/style.css" />
-        <script type="application/ld+json">{raw(JSON.stringify(graph).replaceAll("<", "\\u003c"))}</script>
-        {map ? <script type="module" src="/app.js"></script> : <link rel="stylesheet" href="/report.css" />}
+        {path && <script type="application/ld+json">{raw(JSON.stringify(graph).replaceAll("<", "\\u003c"))}</script>}
+        {map ? (
+          <>
+            <script type="module" src="/app.js"></script>
+            <link rel="modulepreload" href="/map.js" />
+          </>
+        ) : (
+          <link rel="stylesheet" href="/report.css" />
+        )}
       </head>
       <body class={map ? "map" : "report"}>{children}</body>
     </html>
@@ -169,7 +178,7 @@ function home(data?: Snapshot) {
             id="alerts"
             class="primary"
             data-icon="bell"
-            aria-label="Alerts. Alert me only when skies are clear"
+            aria-label="Alerts. Notification delivery is not yet available"
           >
             Alerts
           </button>
@@ -178,13 +187,11 @@ function home(data?: Snapshot) {
         <div id="overview">
           <h2 id="outlook">{best?.label ?? "Tonight’s UK aurora map"}</h2>
           <p id="summary">{description}</p>
-          <button id="best" inert hidden={!best?.clearest}>
-            <span>Clearest dark spell</span>
+          <button id="best" inert hidden={!best?.clear}>
+            <span id="bestTitle">{best?.title}</span>
             <span>
-              <strong id="bestName">{best?.clearestPin?.name}</strong>
-              <span id="windowTime">
-                {best?.clearest && day.format(best.clearest.time) + " " + hour(best.clearest.time) + " UTC"}
-              </span>
+              <strong id="bestName">{best?.pin?.name}</strong>
+              <span id="windowTime">{best?.clear && stamp(best.clear.time)}</span>
             </span>
           </button>
           <div class="metrics">
@@ -206,8 +213,20 @@ function home(data?: Snapshot) {
           <p id="status" role="status" class={status?.stale ? "exception" : ""}>
             {status?.label ?? "Loading"}
           </p>
+          <button id="retryGrid" hidden>
+            Try again
+          </button>
           <a href={hub}>UK outlook</a>
         </div>
+        <p id="loadError" role="alert" hidden>
+          Map unavailable. <a href="">Reload the map</a>
+        </p>
+        <script>
+          {raw(`document.querySelector('script[src="/app.js"]').addEventListener('error', () => {
+          document.getElementById('loadError').hidden = false;
+          document.getElementById('status').hidden = true;
+        });`)}
+        </script>
         {raw(afterOutlook)}
         {data && (
           <script id="snapshot" type="application/json">
@@ -243,36 +262,34 @@ function Links({ place }: { place: Location | undefined }) {
   );
 }
 const iso = (t: number) => new Date(t).toISOString();
-const hour = (t: number) => iso(t).slice(11, 16);
-function stamp(t: number | null | undefined) {
+function sourceStamp(t: number | null | undefined) {
   if (t == null || !Number.isFinite(t)) return "Time unavailable";
   return <time datetime={iso(t)}>{iso(t).slice(0, 19).replace("T", " ")} UTC</time>;
 }
 function observed(data: Snapshot) {
   return data.observed ? Date.parse(data.observed) : NaN;
 }
-const day = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
 const pct = (x: number) => Math.round(x) + "%";
 function report(data: Snapshot, place: Location | undefined, name: string | undefined) {
   if (data.mode !== "live" || !data.field || !data.places.length) return;
   const start = data.start;
   const { hours, noon } = nightPeriod(start);
-  const result = place ? { ...outlook(data, [place], hours, noon), location: place } : ukOutlook(data);
+  const result = place ? placeOutlook(data, place) : ukOutlook(data);
   const pin = result.location;
   const now = read(data, pin.lat, pin.lon, 0, false);
   const rows = Array.from({ length: hours }, (_, i) => read(data, pin.lat, pin.lon, i, false)).filter(
     (row) => row.time >= noon && row.dark > 0,
   );
-  const dark = darkWindow(pin, noon);
+  const dark = result.night;
   const status = freshness(data, Date.now(), data.windObserved ?? Infinity);
   const source = observed(data);
   const sourceTime = Number.isFinite(source)
-    ? (day.format(source) !== day.format(start) ? day.format(source) + " " : "") + hour(source) + " UTC"
+    ? (date(source) !== date(start) ? date(source) + " " : "") + time(source)
     : "an unknown time";
-  const answer = place && Math.round(now.aurora) === 0 ? "No aurora expected" : result.label;
+  const answer = result.label;
   const detail = name
-    ? ` ${place?.slug === "isle-of-skye" ? "on" : "in"} ${name} on ${day.format(start)} ${new Date(start).getUTCFullYear()}, with ${pct(now.cloud)} cloud opacity at ${hour(start)} UTC and a ${pct(now.aurora)} aurora chance in NOAA’s reading at ${sourceTime}.`
-    : ` on ${day.format(start)}, with ${pct(now.cloud)} cloud opacity over ${pin.name} at ${hour(start)} UTC.`;
+    ? ` ${place?.slug === "isle-of-skye" ? "on" : "in"} ${name} on ${date(start)} ${new Date(start).getUTCFullYear()}, with ${pct(now.cloud)} cloud opacity at ${time(start)} and an aurora chance of ${pct(now.aurora)} in NOAA’s reading at ${sourceTime}.`
+    : ` on ${date(start)}, with ${pct(now.cloud)} cloud opacity over ${pin.name} at ${time(start)}.`;
 
   const body = (
     <>
@@ -280,31 +297,26 @@ function report(data: Snapshot, place: Location | undefined, name: string | unde
         {answer}
         <span>{detail}</span>
       </p>
-      {status.stale && <p class="late">{status.label}</p>}
-      {result.clearest && (
+      <p class={status.stale ? "late" : ""}>{status.label}</p>
+      {result.clear && (
         <p>
-          Clear, dark skies at {pin.name} around{" "}
-          <time>
-            {day.format(result.clearest.time)} {hour(result.clearest.time)} UTC
-          </time>{" "}
-          with {pct(result.clearest.cloud)} estimated cloud opacity.
+          {result.title} in {name ?? pin.name} at{" "}
+          <time datetime={iso(result.clear.time)}>{stamp(result.clear.time)}</time> with {pct(result.clear.cloud)} cloud
+          opacity.
         </p>
       )}
-      {"peak" in result && (
+      {result.peak != null && (
         <p>
           Peak aurora probability across {ukPlaces.length} UK locations is {pct(result.peak)}. The readings below are
           for {pin.name}.
         </p>
       )}
-      <a class="map-link" href={"/?spot=" + pin.slug}>
+      <a class="map-link" href={"/?spot=" + pin.slug + (result.clear ? "&hour=" + result.clear.time : "")}>
         Open {pin.name} on the map
       </a>
       <section>
         <h2>
-          {pin.name} at{" "}
-          <time>
-            {day.format(start)} {hour(start)} UTC
-          </time>
+          {pin.name} at <time>{stamp(start)}</time>
         </h2>
         <dl>
           {[
@@ -323,7 +335,7 @@ function report(data: Snapshot, place: Location | undefined, name: string | unde
           Astronomical darkness{" "}
           {dark && dark[0] < start + hours * H ? (
             <time>
-              {hour(dark[0])} to {hour(Math.min(dark[1], start + hours * H))} UTC
+              {time(dark[0])} to {time(Math.min(dark[1], start + hours * H))}
             </time>
           ) : (
             "does not occur in this period."
@@ -343,7 +355,7 @@ function report(data: Snapshot, place: Location | undefined, name: string | unde
             <table>
               <thead>
                 <tr>
-                  {["UTC", "Cloud", "Dark", "Visibility"].map((label) => (
+                  {["UK time", "Cloud", "Dark", "Visibility"].map((label) => (
                     <th scope="col">{label}</th>
                   ))}
                 </tr>
@@ -352,8 +364,8 @@ function report(data: Snapshot, place: Location | undefined, name: string | unde
                 {rows.map((r) => (
                   <tr class={clearHour(r) ? "clear" : ""}>
                     <th scope="row">
-                      {hour(r.time) === "00:00" ? day.format(r.time) + " " : ""}
-                      {hour(r.time)}
+                      {time(r.time).startsWith("00:00") ? date(r.time) + " " : ""}
+                      {time(r.time)}
                     </th>
                     <td>{pct(r.cloud)}</td>
                     <td>{r.dark === 1 ? "Yes" : "No"}</td>
@@ -374,20 +386,20 @@ function Sources({ data }: { data: Snapshot }) {
     <section>
       <h2>Sources</h2>
       <p>
-        <a href={ovation}>NOAA SWPC OVATION</a> {stamp(observed(data))}
+        <a href={ovation}>NOAA SWPC OVATION</a> {sourceStamp(observed(data))}
       </p>
       <p>
         <a href="https://services.swpc.noaa.gov/json/planetary_k_index_1m.json">NOAA Kp index</a>{" "}
-        {stamp(data.kpObserved)}
+        {sourceStamp(data.kpObserved)}
       </p>
       {data.windObserved != null && (
         <p>
           <a href="https://services.swpc.noaa.gov/json/rtsw/rtsw_wind_1m.json">NOAA solar wind {data.source}</a>{" "}
-          {stamp(data.windObserved)}
+          {sourceStamp(data.windObserved)}
         </p>
       )}
       <p>
-        <a href={met}>MET Norway Locationforecast 2.0</a> {stamp(data.metUpdated)}
+        <a href={met}>MET Norway Locationforecast 2.0</a> {sourceStamp(data.metUpdated)}
       </p>
       <p>Data from MET Norway (NLOD 2.0 / CC BY 4.0) and NOAA SWPC (Public Domain).</p>
     </section>
@@ -445,8 +457,9 @@ export async function publicPage(
   load: () => Promise<Snapshot>,
   published: () => Promise<Snapshot | undefined>,
 ) {
-  const response = (body: string, type = "text/html") =>
+  const response = (body: string, type = "text/html", status = 200) =>
     new Response(head ? null : body, {
+      status,
       headers: { "Content-Type": type + "; charset=utf-8", "Referrer-Policy": "no-referrer" },
     });
   if (["/", "/checkout/cancel", "/checkout/success"].includes(path)) {
@@ -457,7 +470,36 @@ export async function publicPage(
   if (path === "/robots.txt") return response(robots, "text/plain");
   if (path === "/llms.txt") return response(index, "text/plain");
   const place = paths.get(path);
-  if (path !== hub && !place && path !== "/sitemap.xml") return new Response("Not found", { status: 404 });
+  if (path !== hub && !place && path !== "/sitemap.xml") {
+    const canonical = path.toLowerCase().replace(/\/+$/, "");
+    if (canonical === hub || paths.has(canonical))
+      return new Response(null, { status: 308, headers: { Location: canonical } });
+    const missing = (
+      <Layout
+        path={null}
+        title={"Page not found | " + brand}
+        description="Find a local aurora report or open the UK map."
+      >
+        <header>
+          <a href="/" class="brand">
+            <Brand />
+          </a>
+          <a href={hub}>UK outlook</a>
+        </header>
+        <main>
+          <article>
+            <h1>Page not found</h1>
+            <p>Choose a local report or search for your place on the map.</p>
+            <a class="map-link" href="/">
+              Open the map
+            </a>
+          </article>
+          <Links place={undefined} />
+        </main>
+      </Layout>
+    );
+    return response(await html`<!doctype html>${missing}`, "text/html", 404);
+  }
   if (head) return response("", path === "/sitemap.xml" ? "application/xml" : "text/html");
   const data = await load();
   if (path === "/sitemap.xml") {
