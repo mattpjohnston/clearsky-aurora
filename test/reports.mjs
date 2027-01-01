@@ -5,7 +5,7 @@ export const locations =
   "edinburgh cairngorms shetland orkney aberdeen inverness glasgow isle-of-skye galloway-forest northumberland lake-district york manchester snowdonia brecon-beacons cardiff london belfast donegal dublin galway reykjavik tromso abisko lofoten"
     .split(" ")
     .map((s) => "/tonight/" + s);
-export function report(path, method = "GET", mode = "live") {
+export function report(path, method = "GET", mode = "live", readings = {}) {
   const start = Math.floor(Date.now() / 3600000) * 3600000;
   const snapshot = {
     start,
@@ -18,6 +18,7 @@ export function report(path, method = "GET", mode = "live") {
     kp: 2.67,
     field: Array(3159).fill(42),
     places: [{ name: "Edinburgh", lat: 55.95, lon: -3.19, cloud: Array(49).fill(12) }],
+    ...readings,
   };
   return worker.fetch(new Request(base + path, { method }), {
     SKY: {

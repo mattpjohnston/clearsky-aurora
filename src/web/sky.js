@@ -67,9 +67,16 @@ export function read(data, lat, lon, h, replay) {
   low /= total;
   mid /= total;
   high /= total;
-  const totalCloud = sum / total;
-  const cloud = effectiveCloud(totalCloud, low, mid, high);
-  return { aurora, cloud, totalCloud, low, mid, high, moon, dark, time, visible: aurora * (1 - cloud / 100) * dark };
+  const cloud = effectiveCloud(sum / total, low, mid, high);
+  return { aurora, cloud, low, mid, high, moon, dark, time, visible: aurora * (1 - cloud / 100) * dark };
+}
+export function clearHour(row) {
+  return row.dark === 1 && row.cloud <= 25;
+}
+export function nightPeriod(start) {
+  const hour = new Date(start).getUTCHours();
+  const hours = (hour < 7 ? 12 : 36) - hour;
+  return { hours, noon: (Math.floor(start / H) + hours - 24) * H };
 }
 export function tonight(data, pin, start, hours = 24, from = start) {
   let best, clear, clearest;
@@ -77,7 +84,7 @@ export function tonight(data, pin, start, hours = 24, from = start) {
     const row = read(data, pin.lat, pin.lon, h, false);
     if (row.time < Math.max(from, start, data.start) || row.time >= start + hours * H || row.dark < 1) continue;
     if (!best || row.visible > best.visible) best = row;
-    if (row.cloud > 25) continue;
+    if (!clearHour(row)) continue;
     if (!clear || row.visible > clear.visible) clear = row;
     if (!clearest || row.cloud < clearest.cloud) clearest = row;
   }
@@ -87,7 +94,7 @@ export function tonight(data, pin, start, hours = 24, from = start) {
 // Treat probabilities that display as 0% consistently with the reading.
 export function verdict(row) {
   if (!row || row.dark < 1) return "No full darkness";
-  if (row.cloud > 25) return "Cloud blocked";
+  if (!clearHour(row)) return "Cloud blocked";
   if (Math.round(row.aurora) === 0) return "Clear skies, no aurora expected";
   return "Aurora possible";
 }
@@ -120,8 +127,9 @@ export function outlook(data, places, hours = 48, from = data.start) {
   const possible = Math.round(clear.aurora) > 0;
   return { label: verdict(clear), pin, clear, possible, clearest, clearestPin };
 }
-export function ukOutlook(data, hours = 48, from = data.start) {
-  const result = outlook(data, ukPlaces, hours, from);
+export function ukOutlook(data) {
+  const { hours, noon } = nightPeriod(data.start);
+  const result = outlook(data, ukPlaces, hours, noon);
   const peak = ukPeak(data);
   const label =
     peak === 0
@@ -131,5 +139,37 @@ export function ukOutlook(data, hours = 48, from = data.start) {
         : result.clearest
           ? "No aurora expected under clear UK skies"
           : result.label;
-  return { ...result, label, peak };
+  const location = result.clearestPin ?? ukPlaces[0];
+  const current = read(data, location.lat, location.lon, 0, false);
+  const summary = `Tonight’s UK aurora map shows a peak chance of ${peak}% and ${Math.round(current.cloud)}% cloud opacity over ${location.name} now.`;
+  return { ...result, label, peak, summary, location };
+}
+
+export function activity(kp) {
+  return kp >= 5 ? "Storm" : kp >= 4 ? "Active" : kp >= 3 ? "Unsettled" : "Quiet";
+}
+export function freshness(data, now, windTime = Infinity) {
+  const solar = Math.min(Date.parse(data.observed), data.kpObserved ?? NaN, windTime);
+  const feeds = [
+    ["NOAA", solar, 60],
+    ["MET Norway", data.metUpdated, 180],
+  ].map(([name, stamp, limit]) => ({
+    name,
+    limit,
+    age: Number.isFinite(stamp) ? Math.max(0, Math.floor((now - stamp) / 60000)) : Infinity,
+  }));
+  const ageText = (minutes) => {
+    if (!Number.isFinite(minutes)) return "age unknown";
+    if (minutes < 1) return "just now";
+    return (minutes < 60 ? minutes + "m" : Math.round(minutes / 60) + "h") + " ago";
+  };
+  const late = feeds.filter((feed) => feed.age >= feed.limit);
+  const oldest = Math.max(...feeds.map((feed) => feed.age));
+  if (late.length > 1 || (late.length && late[0].age < oldest))
+    return { stale: true, label: "Stale " + late.map((feed) => feed.name + " " + ageText(feed.age)).join(", ") };
+  if (late.length || data.mode === "stale") {
+    const age = Number.isFinite(oldest) ? "oldest reading " + ageText(oldest) : "age unknown";
+    return { stale: true, label: "Stale " + (late[0]?.name ?? "data") + ", " + age };
+  }
+  return { stale: false, label: "Updated " + ageText(oldest) };
 }
