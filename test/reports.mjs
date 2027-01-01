@@ -24,7 +24,7 @@ export function report(path, method = "GET", mode = "live", readings = {}) {
     SKY: {
       get: async (key) => {
         if (key !== "latest.json") throw Error("Unexpected R2 key");
-        return { uploaded: new Date(), json: async () => snapshot };
+        return { uploaded: new Date(Date.now()), json: async () => snapshot };
       },
     },
   });

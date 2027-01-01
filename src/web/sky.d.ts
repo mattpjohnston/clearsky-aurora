@@ -1,5 +1,5 @@
 import type { Snapshot } from "../sky";
-import type { Location, Place } from "./locations.js";
+import type { Location } from "./locations.js";
 export const H: number;
 type Reading = {
   time: number;
@@ -10,17 +10,16 @@ type Reading = {
   visible: number;
 };
 export function read(data: Snapshot, lat: number, lon: number, h: number, replay: boolean): Reading;
-export function outlook(
-  data: Snapshot,
-  places: Location[],
-  hours: number,
-  from: number,
-): { label: string; clear?: Reading; pin?: Location; clearestPin?: Location; clearest?: Reading };
-export function darkWindow(pin: Place, start: number): [number, number] | null;
+export function date(t: number): string;
+export function time(t: number): string;
+export function stamp(t: number): string;
+type Outlook = { label: string; location: Location; night: [number, number] | null } & (
+  | { clear: Reading; pin: Location; title: string }
+  | { clear?: never; pin?: never; title?: never }
+);
+export function placeOutlook(data: Snapshot, pin: Location): Outlook & { peak?: never };
 export const ukPlaces: Location[];
-export function ukOutlook(
-  data: Snapshot,
-): ReturnType<typeof outlook> & { peak: number; summary: string; location: Location };
+export function ukOutlook(data: Snapshot): Outlook & { peak: number; summary: string };
 export function nightPeriod(start: number): { hours: number; noon: number };
 export function clearHour(row: Reading): boolean;
 export function activity(kp: number): string;

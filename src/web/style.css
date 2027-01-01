@@ -118,6 +118,8 @@ body {
   min-height: 100dvh;
   display: grid;
   grid-template-rows: auto 1fr;
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
 }
 h1,
 h2 {
@@ -152,6 +154,11 @@ button {
   font-weight: var(--medium);
   transition: background var(--feedback);
 }
+button[inert],
+[inert] button,
+[inert] input {
+  opacity: 0.45;
+}
 button:disabled {
   color: var(--muted);
   cursor: wait;
@@ -182,6 +189,10 @@ svg {
   flex: none;
 }
 a {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--target);
+  min-width: var(--target);
   color: var(--primary);
 }
 header,
@@ -193,6 +204,7 @@ footer,
   background: var(--surface);
 }
 header {
+  flex-wrap: wrap;
   padding-top: env(safe-area-inset-top);
   min-height: calc(var(--bar) + env(safe-area-inset-top));
   gap: var(--md);
@@ -204,7 +216,6 @@ header {
   gap: var(--md);
   margin-right: auto;
   font-size: var(--brand);
-  white-space: nowrap;
 }
 .brand svg {
   width: var(--mark);
@@ -226,6 +237,7 @@ header {
 main {
   display: grid;
   position: relative;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: minmax(var(--stage), 1fr) auto auto auto;
   min-width: 0;
 }
@@ -245,9 +257,13 @@ main {
 }
 #map {
   isolation: isolate;
-  touch-action: none;
+  touch-action: pan-y;
   cursor: crosshair;
   overflow: clip;
+}
+/* Keep one-finger page scrolling whenever the timeline extends below the viewport. */
+#map.pan-both {
+  touch-action: none;
 }
 #markers button,
 #markers span {
@@ -275,6 +291,7 @@ main {
   min-height: var(--target);
 }
 #markers b {
+  white-space: pre;
   font-weight: var(--medium);
   background: var(--surface);
   padding: var(--xs) var(--sm);
@@ -291,6 +308,11 @@ main {
 #markers .west {
   transform: translate(-100%, -50%);
   flex-direction: row-reverse;
+}
+#markers .above {
+  transform: translate(calc(-50% + 4px), calc(-100% + 4px));
+  flex-direction: column-reverse;
+  justify-content: start;
 }
 #markers .active {
   z-index: var(--selection);
@@ -349,6 +371,8 @@ dialog {
   align-items: center;
   gap: var(--sm);
   font-size: var(--caption);
+  max-width: calc(100% - var(--left) - var(--right));
+  flex-wrap: wrap;
   padding: var(--sm) var(--md);
   border-radius: var(--control);
 }
@@ -391,6 +415,9 @@ dialog {
   text-wrap: balance;
 }
 #summary:empty,
+#county:empty,
+#matches:empty,
+#matches:not(:empty) ~ #spots,
 #searchMessage:empty {
   display: none;
 }
@@ -430,16 +457,14 @@ dialog {
 }
 #updates {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   font-size: var(--caption);
   gap: var(--sm);
   flex-wrap: wrap;
 }
 #updates a {
-  display: inline-flex;
-  align-items: center;
-  min-height: var(--xxl);
+  flex: none;
   margin-left: auto;
   text-underline-offset: var(--xs);
 }
@@ -494,6 +519,7 @@ input[type="number"] {
 }
 .metrics div {
   display: flex;
+  flex-wrap: wrap;
   gap: var(--xs);
   align-items: baseline;
 }
@@ -522,6 +548,8 @@ dd {
   font-size: var(--small);
   margin-top: var(--sm);
 }
+.warning,
+#loadError,
 #status.exception,
 #searchMessage {
   color: var(--warning);
@@ -547,8 +575,9 @@ dd {
   grid-area: 1/1;
   overflow-wrap: anywhere;
 }
-#verdict span:last-child {
-  display: inline-block;
+#county {
+  color: var(--subtle);
+  font-size: var(--caption);
 }
 #reason {
   color: var(--text);
@@ -567,6 +596,8 @@ dd {
   border-color: var(--control-line);
 }
 #about {
+  margin-left: auto;
+  min-width: var(--target);
   padding-inline-end: 0;
 }
 #wind div {
@@ -658,6 +689,9 @@ input[type="checkbox"] {
   grid-column: 1/-1;
   margin: 0;
 }
+#search {
+  container-type: inline-size;
+}
 #postcode {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
@@ -669,6 +703,35 @@ input[type="checkbox"] {
   margin: 0;
   flex: 1;
   min-width: 0;
+}
+#matches {
+  display: grid;
+  gap: var(--sm);
+  margin-top: var(--sm);
+}
+#matches button {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  row-gap: 0;
+  text-align: start;
+  padding: var(--sm) var(--md);
+}
+#matches span {
+  color: var(--subtle);
+  font-size: var(--caption);
+}
+@container (width < 18rem) {
+  #matches button {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@container (width < 13rem) {
+  #postcode {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+#search:has(#matches:not(:empty)) #searchMessage {
+  color: var(--text);
 }
 #spots {
   display: grid;
@@ -693,14 +756,14 @@ input[type="checkbox"] {
   main {
     grid-template-rows: minmax(var(--stage), 1fr) auto auto;
   }
+  #stage,
   #panel {
-    position: absolute;
-    grid-row: 1;
-    top: var(--gutter);
-    left: var(--left);
-    width: var(--pane);
-    max-height: calc(100% - var(--gutter) * 2);
-    overflow: auto;
+    grid-area: 1 / 1;
+  }
+  #panel {
+    align-self: start;
+    margin: var(--gutter) 0 var(--gutter) var(--left);
+    width: min(max(var(--pane), 22rem), 48%);
     z-index: var(--overlay);
   }
 }
@@ -709,19 +772,24 @@ input[type="checkbox"] {
     --decision: 1.375rem;
   }
   #panel {
+    container-type: inline-size;
     position: relative;
     padding: var(--sm) var(--right) 0 var(--left);
     border: 0;
     border-top: var(--hair) solid var(--line);
     border-radius: 0;
   }
+  /* Reserve the space taken by the forecast while it loads. */
+  #panel:has(#overview:not([hidden]) .metrics:not([hidden])) {
+    min-height: 172px;
+  }
   #overview,
   #details {
     gap: var(--xs);
   }
   #overview {
-    grid-template-columns: minmax(0, 1fr) auto;
-    column-gap: var(--lg);
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 8.5rem), 1fr));
+    column-gap: var(--sm);
   }
   #summary,
   #outlook {
@@ -742,7 +810,7 @@ input[type="checkbox"] {
     font-size: var(--small);
   }
   #details #back {
-    grid-area: 1/2/3;
+    grid-area: 1/3/3;
     justify-self: end;
     width: var(--target);
     justify-content: end;
@@ -752,43 +820,73 @@ input[type="checkbox"] {
   }
   #details #verdict {
     font-size: var(--heading);
-    grid-area: 1/1;
+    grid-area: 1/1/2/3;
   }
   #details #place {
     grid-area: 2/1;
     font-size: var(--body);
   }
   #details #coords,
-  #details #reason,
-  #details #night {
+  #reason span:not(:first-child) {
     display: none;
+  }
+  #details #reason {
+    grid-area: 2/2;
+    justify-self: end;
+    text-align: end;
   }
   .actions {
     margin: 0;
   }
   #details {
+    grid-template-columns: minmax(0, auto) minmax(8rem, 1fr) var(--target);
     line-height: var(--tight);
   }
+  @container (width < 20rem) {
+    #details {
+      grid-template-columns: minmax(0, 1fr) var(--target);
+    }
+    #details #back {
+      grid-area: 1/2/3;
+    }
+    #details #verdict {
+      grid-column: 1;
+    }
+    #details #reason {
+      grid-area: auto / 1 / auto / -1;
+      justify-self: start;
+      text-align: start;
+    }
+    #night span {
+      text-wrap: balance;
+    }
+  }
   #status.exception {
-    padding-block: 0;
+    padding: 0 var(--xs);
+  }
+  #reason,
+  #night {
+    font-size: var(--small);
+    gap: var(--fine) var(--sm);
   }
   #updates {
     gap: 0 var(--xs);
-    align-items: center;
-  }
-  #updates a {
-    min-height: var(--target);
   }
   #status,
   #archive {
     margin: 0;
+    max-width: 100%;
+  }
+  @container (min-width: 20rem) {
+    #updates {
+      flex-wrap: nowrap;
+    }
   }
   #details:has(#cloudLayers:not([hidden])) #place {
     font-size: var(--caption);
   }
 
   .metrics {
-    grid-column: 2;
     flex-direction: column;
     align-items: end;
     justify-content: center;
@@ -816,10 +914,11 @@ input[type="checkbox"] {
     justify-content: end;
     padding: 0;
   }
+  #stage {
+    min-height: max(300px, 13rem);
+  }
   #key {
     bottom: var(--md);
-    max-width: calc(100% - var(--left) - var(--right));
-    flex-wrap: wrap;
     justify-content: center;
     padding-inline: var(--sm);
   }
@@ -927,6 +1026,7 @@ input[type="checkbox"] {
 #controls,
 .tabs {
   gap: var(--md);
+  flex-wrap: wrap;
 }
 
 .tabs button {
@@ -957,12 +1057,13 @@ input[type="checkbox"] {
 
 #target {
   overflow-wrap: anywhere;
-  min-width: 0;
+  min-width: var(--target);
   text-align: start;
 }
 
 #legend {
   margin-inline-start: auto;
+  flex-wrap: wrap;
   gap: var(--lg);
   font-size: var(--body);
   color: var(--subtle);
@@ -1048,7 +1149,7 @@ input[type="checkbox"] {
 
 #plot {
   position: relative;
-  height: calc(var(--plot) + var(--xxl));
+  height: max(5rem, calc(var(--plot) + var(--xxl)));
 }
 
 #hour,
@@ -1083,8 +1184,6 @@ input[type="checkbox"] {
 
 @media (width < 1200px) {
   #controls {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr) auto;
     gap: var(--xs) var(--sm);
   }
 
@@ -1095,7 +1194,7 @@ input[type="checkbox"] {
 
   .readings {
     display: flex;
-    grid-column: 1 / -1;
+    width: 100%;
     flex-wrap: wrap;
     justify-content: space-between;
     gap: var(--xs);
@@ -1105,7 +1204,7 @@ input[type="checkbox"] {
   }
 
   #target {
-    justify-self: end;
+    margin-inline-start: auto;
   }
 }
 
@@ -1116,9 +1215,6 @@ input[type="checkbox"] {
     font-size: var(--caption);
   }
 
-  #controls {
-    grid-template-columns: auto auto minmax(0, 1fr);
-  }
   #target {
     padding-inline: 0;
   }

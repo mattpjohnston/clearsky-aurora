@@ -1,4 +1,5 @@
 import { report, hub } from "./reports.mjs";
+import { polish, captureCard } from "./polish.mjs";
 import { cold, isolatedStats } from "./cold.mjs";
 import { createServer } from "vite";
 import { chromium } from "playwright";
@@ -23,7 +24,7 @@ async function checkReports(browser) {
       cloudLow: [80, 0, 0, 0, 27, 26, ...Array(43).fill(27)],
     },
   ];
-  const readings = { places, metUpdated: now - 3 * 3600000 };
+  const readings = { places, metUpdated: now - 6 * 3600000 };
   const responses = new Map();
   mock.timers.enable({ apis: ["Date"], now });
   try {
@@ -47,6 +48,7 @@ async function checkReports(browser) {
 
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
   await page.clock.setFixedTime(now);
+  await page.route(origin + "/?spot=london&hour=" + Date.UTC(2026, 11, 28, 23), home);
   await page.route(origin + "/?spot=london", home);
   await page.route("**/api/grid", (r) => r.abort());
   await page.route("**/api/bz", (r) => r.fulfill({ json: {} }));
@@ -54,7 +56,7 @@ async function checkReports(browser) {
   for (const path of [hub, "/tonight/london"]) {
     await page.route(origin + path, (r) => r.fulfill({ contentType: "text/html", body: responses.get(path) }));
     await page.goto(origin + path);
-    assert.ok(await page.getByText(/Stale MET Norway.*3h ago/).isVisible());
+    assert.ok(await page.getByText(/Stale MET Norway 6h ago/).isVisible());
     assert.equal(await page.getByText("Cloud opacity", { exact: true }).locator("+ dd").innerText(), "76%");
     clouds = await page.locator("tbody tr td:first-of-type").allTextContents();
     assert.deepEqual(clouds.slice(0, 6), ["76%", "17%", "14%", "25%", "26%", "25%"]);
@@ -62,20 +64,20 @@ async function checkReports(browser) {
     assert.deepEqual(clear, ["17%", "14%", "25%"]);
   }
   const answer = await page.locator(".answer").textContent();
-  assert.match(answer, /Aurora possible in London on 28 Dec 2026.*76%.*NOAA.*21:00 UTC/);
+  assert.match(answer, /Aurora possible in London on 28 Dec 2026.*76%.*NOAA.*21:00 GMT/);
   assert.equal(await page.locator('meta[name="description"]').getAttribute("content"), answer);
   const viewingTime = await page
-    .getByText(/Clear, dark skies/)
+    .getByText(/Best chance tonight in London/)
     .locator("time")
     .innerText();
-  assert.equal(viewingTime, "28 Dec 23:00 UTC");
+  assert.equal(viewingTime, "28 Dec 23:00 GMT");
   await page.getByRole("link", { name: /London.*map/ }).click();
   await page.locator("#markers button").first().waitFor();
   assert.ok(await page.getByRole("heading", { name: "London", exact: true }).isVisible());
   assert.equal(await page.locator("#target").textContent(), "London");
   const slider = page.getByRole("slider");
   assert.equal(await page.locator("#verdict").innerText(), "Aurora possible");
-  assert.equal(await slider.getAttribute("aria-valuetext"), viewingTime);
+  assert.equal(await slider.getAttribute("aria-valuetext"), viewingTime + ", 42% aurora, 14% cloud, Aurora possible");
   assert.ok((await page.getByRole("link", { name: "UK outlook" }).boundingBox()).height >= 48);
   await slider.press("Home");
   for (const cloud of clouds) {
@@ -100,6 +102,7 @@ await server.listen();
 const browser = await chromium.launch(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : {});
 try {
   const reports = await checkReports(browser);
+  await polish(browser, origin);
   for (const [width, height] of [
     [390, 844],
     [1280, 800],
@@ -111,6 +114,7 @@ try {
     const errors = [];
     page.on("pageerror", (e) => errors.push(e.message));
     await page.route("**/api/grid", (route) => route.fulfill({ status: 503, body: "" }));
+    await page.addInitScript(captureCard);
     await page.goto("http://localhost:" + port);
     const button = (name) => page.getByRole("button", { name, exact: true });
     async function fits() {
@@ -144,6 +148,10 @@ try {
     }
     await page.locator("#markers button").first().waitFor();
     await page.getByText("Demo data", { exact: true }).waitFor();
+    assert.equal(await page.locator("#outlook").innerText(), "Live readings unavailable");
+    assert.match(await page.locator("#summary").innerText(), /simulated example/);
+    for (const selector of ["#source", "#best", ".metrics"]) assert.ok(await page.locator(selector).isHidden());
+    assert.doesNotMatch(await page.locator("#markers").innerText(), /clearest|best chance/);
     const air = await isolatedStats(page, "air");
     assert.ok(air.opaque > 0 && air.fraction > 0.5 && air.distinct > 20, `Cold #air: ${JSON.stringify(air)}`);
     assert.ok(await page.locator("#reset").isHidden());
@@ -159,6 +167,8 @@ try {
     if (width === 390) {
       let requests = 0;
       await page.route("https://api.postcodes.io/**", (r) => {
+        if (r.request().url().endsWith("places?limit=100&q=Unknown%20city%20name"))
+          return r.fulfill({ json: { result: [] } });
         requests++;
         assert.match(r.request().url(), /EH1%201YZ$/);
         return r.fulfill({ json: { result: { latitude: 55.95, longitude: -3.19 } } });
@@ -209,15 +219,24 @@ try {
     await button("Export 4K card").click();
     const png = await readFile(await (await download).path());
     assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [3840, 2160]);
+    const card = await page.evaluate(() => window.card.map(([text]) => text).join(" "));
+    assert.match(card, /SIMULATED/);
+    assert.doesNotMatch(card, /MET Norway|NOAA|Aurora possible/);
     await button("72h replay").click();
-    await page.getByText("Simulated storm preview — live 72h archive unavailable").waitFor();
+    await page.getByText("Simulated storm preview. Live 72h archive unavailable").waitFor();
     await fits();
     assert.ok(await page.locator(".metrics").isHidden());
     await page.getByRole("slider").press("End");
     assert.equal(await page.getByRole("slider").inputValue(), "72");
     await button("Play").click();
     await button("Pause").click();
-    await button("Alerts. Alert me only when skies are clear").click();
+    await button("Alerts. Notification delivery is not yet available").click();
+    assert.match(await page.locator("#payment").innerText(), /^Notification delivery is not yet available/);
+    assert.match(await page.locator("#plan option:checked").textContent(), /^£9/);
+    await page.locator("#plan").selectOption("monthly_alerts");
+    assert.match(await page.locator("#plan option:checked").textContent(), /^£5/);
+    assert.ok(await button("Continue to pay £5 per month").isVisible());
+    await page.locator("#plan").selectOption("season_pass");
     for (const [channel, label] of [
       ["Pushover", "Pushover user key"],
       ["Telegram", "Telegram handle"],
@@ -229,11 +248,11 @@ try {
     }
     await page.locator("#channel").selectOption("Webhook");
     await page.locator("#destination").fill("http://example.test/alerts");
-    await button("Continue to checkout").click();
+    await button("Continue to pay £9").click();
     assert.ok(await page.locator("#destination").evaluate((e) => e.validity.customError));
     await page.locator("#channel").selectOption("Email");
     await page.locator("#destination").fill("person@example.test");
-    await button("Continue to checkout").click();
+    await button("Continue to pay £9").click();
     await page.getByText(/Checkout is unavailable/).waitFor();
     await check();
     await page.keyboard.press("Escape");
@@ -267,14 +286,14 @@ try {
         json: { bz: -12.5, observed: now, speed: 428, density: 3.5, source: "ACE", windObserved: now - 60000 },
       }),
     );
-    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.goto(origin, { waitUntil: "domcontentloaded" });
     await page.locator("#status").waitFor();
     await page.evaluate(() => document.fonts.ready);
     assert.equal(await page.locator("#kp").textContent(), "—");
     assert.equal(await page.locator("#status").textContent(), "Loading");
     const stage = await page.locator("#map").boundingBox();
     release();
-    await page.getByText("Updated 12m ago", { exact: true }).waitFor();
+    await page.getByText("NOAA 4m ago · MET Norway 12m ago", { exact: true }).waitFor();
     assert.equal(await page.locator("#kp").textContent(), "2.7/9");
     assert.equal(await page.locator("#activity").textContent(), "Quiet");
     assert.ok(await page.locator("#bz").isHidden());
@@ -335,21 +354,22 @@ try {
     assert.match(await page.locator("#cloudLayers").textContent(), /High 100%/);
     await fits();
     await button("48h outlook").click();
-    assert.equal(await page.locator("#status").textContent(), "Updated 12m ago");
-    data.metUpdated = now - 180 * 60000;
+    assert.equal(await page.locator("#status").textContent(), "NOAA 4m ago · MET Norway 12m ago");
+    data.metUpdated = now - 360 * 60000;
     await page.reload();
     await page
-      .getByText(/Stale MET Norway, oldest reading 3h ago/)
+      .getByText(/Stale MET Norway 6h ago/)
       .first()
       .waitFor();
     await fits();
+    await button("Overview").click();
     data.field.fill(0);
     data.places = data.places.map((p) => ({ ...p, cloud: Array(49).fill(p.name === "London" ? 15 : 100) }));
     await page.reload();
     await page.getByRole("heading", { name: "No aurora expected in the UK" }).waitFor();
     assert.equal(await page.locator("#peak").textContent(), "0%");
     assert.equal(await page.locator("#target").textContent(), "London");
-    await page.getByRole("button", { name: "London (clearest)", exact: true }).waitFor();
+    await page.getByRole("button", { name: "London, clearest at 22:00 GMT", exact: true }).waitFor();
     assert.ok(await page.locator("#thumb").isVisible());
     const spell = page.getByRole("button", { name: /^Clearest dark spell London / });
     if (width === 390) assert.ok((await spell.boundingBox()).height >= 48, "Clearest spell must be 48px tall");
@@ -362,7 +382,7 @@ try {
     await page.locator("#code").fill("Cairngorms");
     await button("Find").click();
     await page.getByRole("heading", { name: "Cairngorms", exact: true }).waitFor();
-    await page.locator("#verdict").getByText("No clear, dark hours", { exact: true }).waitFor();
+    await page.locator("#verdict").getByText("Cloud all night", { exact: true }).waitFor();
     await fits();
     await check();
     const privateId = crypto.randomUUID();
@@ -431,7 +451,7 @@ try {
     );
     await page.goto("http://localhost:" + port);
     await page.locator("#markers button").first().waitFor();
-    await page.getByRole("button", { name: "Alerts. Alert me only when skies are clear", exact: true }).click();
+    await page.getByRole("button", { name: "Alerts. Notification delivery is not yet available", exact: true }).click();
     const options = await page.locator("#plan option").allTextContents();
     assert.ok(
       options.some((o) => o.includes("£9")),
@@ -444,7 +464,7 @@ try {
     await page.locator("#plan").selectOption("season_pass");
     await page.locator("#channel").selectOption("Email");
     await page.locator("#destination").fill("alerts@example.test");
-    await page.getByRole("button", { name: "Continue to checkout", exact: true }).click();
+    await page.getByRole("button", { name: "Continue to pay £9", exact: true }).click();
     await page.waitForURL("**/checkout/success?session_id=" + sessionId);
     assert.equal(checkoutPayload?.plan, "season_pass");
     assert.equal(checkoutPayload?.channel, "Email");

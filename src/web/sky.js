@@ -1,6 +1,14 @@
 import { locations } from "./locations.js";
 
 export const H = 3600000;
+const uk = { timeZone: "Europe/London" };
+const day = new Intl.DateTimeFormat("en-GB", { ...uk, day: "numeric", month: "short" });
+const clock = new Intl.DateTimeFormat("en-GB", { ...uk, hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+// Some browsers format the UK abbreviations as GMT+0 and GMT+1.
+const summer = (t) => Number(clock.format(t).slice(0, 2)) !== new Date(t).getUTCHours();
+export const date = (t) => day.format(t);
+export const time = (t) => clock.format(t) + (summer(t) ? " BST" : " GMT");
+export const stamp = (t) => date(t) + " " + time(t);
 const rad = Math.PI / 180;
 function sun(lat, lon, date) {
   const d = date / 86400000 - 10957.5;
@@ -10,7 +18,7 @@ function sun(lat, lon, date) {
   const angle = rad * (280.16 + 360.9856235 * d + lon) - Math.atan2(0.91748 * Math.sin(ecliptic), Math.cos(ecliptic));
   return Math.asin(Math.sin(lat * rad) * Math.sin(dec) + Math.cos(lat * rad) * Math.cos(dec) * Math.cos(angle)) / rad;
 }
-export function darkWindow(pin, start) {
+function darkWindow(pin, start) {
   let from, to;
   for (let t = start; t <= start + 24 * H; t += H / 12) {
     if (sun(pin.lat, pin.lon, t) <= -18) {
@@ -74,15 +82,19 @@ export function clearHour(row) {
   return row.dark === 1 && row.cloud <= 25;
 }
 export function nightPeriod(start) {
-  const hour = new Date(start).getUTCHours();
-  const hours = (hour < 7 ? 12 : 36) - hour;
-  return { hours, noon: (Math.floor(start / H) + hours - 24) * H };
+  // The evening runs from local noon to local noon, including both hours when clocks go back.
+  const offset = (t) => (summer(t) ? H : 0);
+  const local = start + offset(start);
+  const midday = (Math.floor((local - 7 * H) / (24 * H)) * 24 + 12) * H;
+  const end = midday + 24 * H;
+  return { hours: (end - offset(end) - start) / H, noon: midday - offset(midday) };
 }
 export function tonight(data, pin, start, hours = 24, from = start) {
   let best, clear, clearest;
-  for (let h = 0; h <= hours; h++) {
-    const row = read(data, pin.lat, pin.lon, h, false);
-    if (row.time < Math.max(from, start, data.start) || row.time >= start + hours * H || row.dark < 1) continue;
+  const end = Math.min(data.start + 49 * H, start + hours * H);
+  for (let t = Math.max(from, start, data.start); t < end; t += H) {
+    const row = read(data, pin.lat, pin.lon, (t - data.start) / H, false);
+    if (row.dark < 1) continue;
     if (!best || row.visible > best.visible) best = row;
     if (!clearHour(row)) continue;
     if (!clear || row.visible > clear.visible) clear = row;
@@ -91,12 +103,13 @@ export function tonight(data, pin, start, hours = 24, from = start) {
   return { best, clear, clearest };
 }
 
-// Treat probabilities that display as 0% consistently with the reading.
+// A rounded single-digit chance is too low to recommend a trip.
+const possible = (chance) => Math.round(chance) >= 10;
 export function verdict(row) {
   if (!row || row.dark < 1) return "No full darkness";
   if (!clearHour(row)) return "Cloud blocked";
   if (Math.round(row.aurora) === 0) return "Clear skies, no aurora expected";
-  return "Aurora possible";
+  return possible(row.aurora) ? "Aurora possible" : "Aurora unlikely";
 }
 export const ukPlaces = locations.filter((place) => place.region === "UK");
 
@@ -104,11 +117,11 @@ export function ukPeak(data) {
   return Math.round(Math.max(...ukPlaces.map((place) => read(data, place.lat, place.lon, 0, false).aurora)));
 }
 
-export function outlook(data, places, hours = 48, from = data.start) {
-  let darkest, clear, pin, clearest, clearestPin;
+export function outlook(data, places, hours = 48, from = data.start, start = data.start) {
+  let dark, clear, pin, clearest, clearestPin;
   for (const place of places) {
-    const candidate = tonight(data, place, data.start, hours, from);
-    darkest ??= candidate.best;
+    const candidate = tonight(data, place, start, hours, from);
+    dark ??= candidate.best;
     const spell = candidate.clearest;
     if (
       spell &&
@@ -118,31 +131,54 @@ export function outlook(data, places, hours = 48, from = data.start) {
       clearestPin = place;
     }
     const row = candidate.clear;
-    if (row && (!clear || row.visible > clear.visible || (row.visible === clear.visible && row.time < clear.time))) {
+    if (!row || !possible(row.aurora)) continue;
+    if (!clear || row.visible > clear.visible || (row.visible === clear.visible && row.time < clear.time)) {
       clear = row;
       pin = place;
     }
   }
-  if (!clear) return { label: darkest ? "Cloud all night" : "No full darkness" };
-  const possible = Math.round(clear.aurora) > 0;
-  return { label: verdict(clear), pin, clear, possible, clearest, clearestPin };
+  if (clear)
+    return {
+      label: verdict(clear),
+      pin,
+      clear,
+      title: "Best chance tonight",
+      marker: "best chance at " + time(clear.time),
+    };
+  if (clearest)
+    return {
+      label: verdict(clearest),
+      pin: clearestPin,
+      clear: clearest,
+      title: "Clearest dark spell",
+      marker: "clearest at " + time(clearest.time),
+    };
+  return { label: dark ? "Cloud all night" : "No full darkness" };
 }
-export function ukOutlook(data) {
-  const { hours, noon } = nightPeriod(data.start);
-  const result = outlook(data, ukPlaces, hours, noon);
+export function placeOutlook(data, pin, start = data.start) {
+  const { hours, noon } = nightPeriod(start);
+  const night = darkWindow(pin, noon);
+  const result = outlook(data, [pin], hours, noon, start);
+  if (night && night[1] < start) result.label = "Full darkness has ended";
+  else if (night && result.label === "No full darkness") result.label = "No fully dark hour";
+  return { ...result, night, location: pin };
+}
+export function ukOutlook(data, start = data.start) {
+  const { hours, noon } = nightPeriod(start);
+  const result = outlook(data, ukPlaces, hours, noon, start);
   const peak = ukPeak(data);
-  const label =
-    peak === 0
-      ? "No aurora expected in the UK"
-      : result.possible
-        ? "Aurora possible in the UK"
-        : result.clearest
-          ? "No aurora expected under clear UK skies"
-          : result.label;
-  const location = result.clearestPin ?? ukPlaces[0];
-  const current = read(data, location.lat, location.lon, 0, false);
-  const summary = `Tonight’s UK aurora map shows a peak chance of ${peak}% and ${Math.round(current.cloud)}% cloud opacity over ${location.name} now.`;
-  return { ...result, label, peak, summary, location };
+  let label = result.label;
+  if (peak === 0) label = "No aurora expected in the UK";
+  else if (result.clear) {
+    if (!possible(peak)) label = "Aurora unlikely in the UK";
+    else if (Math.round(result.clear.aurora) === 0) label = "No aurora expected under clear UK skies";
+    else label += " in the UK";
+  }
+  const location = result.pin ?? ukPlaces[0];
+  const summary = result.clear
+    ? `${location.name} at ${stamp(result.clear.time)} has ${Math.round(result.clear.cloud)}% cloud opacity. The UK peak chance is ${peak}%.`
+    : `The peak aurora chance across UK locations is ${peak}%.`;
+  return { ...result, label, peak, summary, location, night: darkWindow(location, noon) };
 }
 
 export function activity(kp) {
@@ -152,7 +188,7 @@ export function freshness(data, now, windTime = Infinity) {
   const solar = Math.min(Date.parse(data.observed), data.kpObserved ?? NaN, windTime);
   const feeds = [
     ["NOAA", solar, 60],
-    ["MET Norway", data.metUpdated, 180],
+    ["MET Norway", data.metUpdated, 360],
   ].map(([name, stamp, limit]) => ({
     name,
     limit,
@@ -163,13 +199,10 @@ export function freshness(data, now, windTime = Infinity) {
     if (minutes < 1) return "just now";
     return (minutes < 60 ? minutes + "m" : Math.round(minutes / 60) + "h") + " ago";
   };
-  const late = feeds.filter((feed) => feed.age >= feed.limit);
-  const oldest = Math.max(...feeds.map((feed) => feed.age));
-  if (late.length > 1 || (late.length && late[0].age < oldest))
-    return { stale: true, label: "Stale " + late.map((feed) => feed.name + " " + ageText(feed.age)).join(", ") };
-  if (late.length || data.mode === "stale") {
-    const age = Number.isFinite(oldest) ? "oldest reading " + ageText(oldest) : "age unknown";
-    return { stale: true, label: "Stale " + (late[0]?.name ?? "data") + ", " + age };
-  }
-  return { stale: false, label: "Updated " + ageText(oldest) };
+  const late = feeds.some((feed) => feed.age >= feed.limit);
+  const label = feeds
+    .map(({ name, age, limit }) => (age >= limit ? "Stale " : "") + name + " " + ageText(age))
+    .join(" · ");
+  if (!late && data.mode === "stale") return { stale: true, label: "Stale data · " + label };
+  return { stale: late, label };
 }
