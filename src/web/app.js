@@ -938,9 +938,14 @@ async function subscribeBrowserPush(vapidPublicKey, { forceRefresh = false } = {
     return { ok: false, error: "Could not register this browser for push alerts. Try again." };
   }
 }
-async function validateLivePushSetup(vapidPublicKey) {
+async function validateLivePushSetup(config) {
   if (!activeSetup?.setupId || !el("deliveryAddress").value.trim()) {
     return { ok: false, error: "Click Enable browser alerts to register this browser before checkout." };
+  }
+  if (activeSetup.vapidPublicKey !== config.vapidPublicKey || activeSetup.mode !== config.mode) {
+    const error = "Alert delivery settings changed. Click Enable browser alerts again before checkout.";
+    clearActiveSetup(error);
+    return { ok: false, error };
   }
   if (!("Notification" in window) || Notification.permission !== "granted") {
     const error = "Notifications are blocked in this browser. Allow notifications for this site and re-enable alerts.";
@@ -953,7 +958,7 @@ async function validateLivePushSetup(vapidPublicKey) {
     return { ok: false, error };
   }
   try {
-    const expectedKey = decodeVapidKey(vapidPublicKey);
+    const expectedKey = decodeVapidKey(config.vapidPublicKey);
     const sw = await waitForReadyServiceWorker(5000);
     const sub = await sw.pushManager.getSubscription();
     const json = typeof sub?.toJSON === "function" ? sub.toJSON() : null;
@@ -992,6 +997,16 @@ async function registerAlertSetup(subscription, settings) {
     return { ok: false, error: result?.error || "Could not save your browser push address. Try again." };
   }
   return { ok: true, setupId: result.setupId, maskedEndpoint: result.maskedEndpoint };
+}
+async function requestCheckoutSession(plan, setupId) {
+  const res = await fetch("/api/checkout", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ plan, setupId }),
+    signal: AbortSignal.timeout(8000),
+  });
+  const result = await res.json().catch(() => null);
+  return { res, result };
 }
 el("plan").onchange = () => updatePlanCopy();
 el("min").oninput = () => setFieldInvalid("min", false);
@@ -1036,7 +1051,7 @@ el("alerts").onclick = async () => {
     return;
   }
   if (activeSetup && config.vapidPublicKey) {
-    await validateLivePushSetup(config.vapidPublicKey);
+    await validateLivePushSetup(config);
     if (reqId !== alertsRequest || !modal.open || el("payment").hidden) return;
   }
   alertsConfig = config;
@@ -1077,6 +1092,8 @@ el("enablePush").onclick = async () => {
       maskedEndpoint: reg.maskedEndpoint,
       signature: settings.signature,
       subscription: subResult.subscription,
+      vapidPublicKey: alertsConfig.vapidPublicKey,
+      mode: alertsConfig.mode,
     };
     el("deliveryAddress").value = "Browser push · " + reg.maskedEndpoint;
     setFieldInvalid("deliveryAddress", false);
@@ -1085,7 +1102,7 @@ el("enablePush").onclick = async () => {
     if (reqId !== alertsRequest || !modal.open || el("payment").hidden) return;
     clearActiveSetup("Could not register this browser. Try again.");
   } finally {
-    if (reqId === alertsRequest && alertsConfig?.ready) updatePlanCopy();
+    if (reqId === alertsRequest && alertsConfig) updatePlanCopy();
   }
 };
 el("payment").onsubmit = async (e) => {
@@ -1095,6 +1112,7 @@ el("payment").onsubmit = async (e) => {
     return;
   }
   const selectedPlan = el("plan").value;
+  const submitMode = alertsConfig.mode;
   const settings = readAlertSettings();
   if (!settings.ok) {
     setModalMessage(settings.error);
@@ -1112,7 +1130,7 @@ el("payment").onsubmit = async (e) => {
   setPaymentControlsDisabled(true);
   let focusTarget = null;
   try {
-    const liveCheck = await validateLivePushSetup(alertsConfig.vapidPublicKey);
+    const liveCheck = await validateLivePushSetup(alertsConfig);
     if (reqId !== alertsRequest || !modal.open || el("payment").hidden) return;
     if (!liveCheck.ok) {
       setModalMessage("");
@@ -1136,21 +1154,64 @@ el("payment").onsubmit = async (e) => {
       setupId = refreshed.setupId;
       el("deliveryAddress").value = "Browser push · " + refreshed.maskedEndpoint;
     }
-    const res = await fetch("/api/checkout", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ plan: selectedPlan, setupId }),
-      signal: AbortSignal.timeout(8000),
-    });
-    const result = await res.json().catch(() => null);
+    let { res, result } = await requestCheckoutSession(selectedPlan, setupId);
     if (reqId !== alertsRequest || !modal.open || el("payment").hidden) return;
+    if (res.status === 409) {
+      const freshConfig = await loadAlertsConfig();
+      if (reqId !== alertsRequest || !modal.open || el("payment").hidden) return;
+      alertsConfig = freshConfig;
+      if (!freshConfig.ready || !freshConfig.vapidPublicKey) {
+        clearActiveSetup("Browser alert delivery is unavailable right now.");
+        setModalMessage("Browser alert delivery is unavailable right now. Checkout is disabled.");
+        return;
+      }
+      if (freshConfig.mode !== submitMode) {
+        clearActiveSetup(
+          "Checkout mode changed. Review the updated price and click Enable browser alerts to continue.",
+        );
+        setModalMessage("Checkout mode changed. Review the updated price before continuing.");
+        focusTarget = el("enablePush");
+        return;
+      }
+      setModalMessage("Refreshing browser alert registration…", "pending");
+      const subResult = await subscribeBrowserPush(freshConfig.vapidPublicKey, { forceRefresh: true });
+      if (reqId !== alertsRequest || !modal.open || el("payment").hidden) return;
+      if (!subResult.ok) {
+        clearActiveSetup(subResult.error);
+        setModalMessage("");
+        focusTarget = el("enablePush");
+        return;
+      }
+      const reReg = await registerAlertSetup(subResult.subscription, settings);
+      if (reqId !== alertsRequest || !modal.open || el("payment").hidden) return;
+      if (!reReg.ok) {
+        clearActiveSetup(reReg.error);
+        setModalMessage("");
+        focusTarget = el("enablePush");
+        return;
+      }
+      activeSetup = {
+        setupId: reReg.setupId,
+        maskedEndpoint: reReg.maskedEndpoint,
+        signature: settings.signature,
+        subscription: subResult.subscription,
+        vapidPublicKey: freshConfig.vapidPublicKey,
+        mode: freshConfig.mode,
+      };
+      el("deliveryAddress").value = "Browser push · " + reReg.maskedEndpoint;
+      setFieldInvalid("deliveryAddress", false);
+      setDeliveryStatus("This browser is registered for alerts.", "confirmed");
+      setModalMessage("Opening checkout…", "pending");
+      ({ res, result } = await requestCheckoutSession(selectedPlan, reReg.setupId));
+      if (reqId !== alertsRequest || !modal.open || el("payment").hidden) return;
+    }
     if (!res.ok || !result?.url) return setModalMessage(result?.error || "Could not reach checkout. Try again.");
     location.assign(result.url);
   } catch {
     if (reqId !== alertsRequest || !modal.open || el("payment").hidden) return;
     setModalMessage("Could not reach checkout. Try again.");
   } finally {
-    if (reqId === alertsRequest && alertsConfig?.ready) updatePlanCopy();
+    if (reqId === alertsRequest && alertsConfig) updatePlanCopy();
     if (reqId === alertsRequest && modal.open && !el("payment").hidden) focusTarget?.focus();
   }
 };

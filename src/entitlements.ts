@@ -28,7 +28,7 @@ export type ActiveAlert = {
   expiresAt: string | null;
   setupId: string;
   subscription: PushSubscriptionData;
-  subscriptionVersion?: number;
+  subscriptionVersion?: string | number;
   maskedEndpoint: string;
   pins: string[];
   aurora: number;
@@ -37,17 +37,11 @@ export type ActiveAlert = {
   updatedAt?: string;
 };
 
-type PinClaim = {
-  claimedAt: number;
-  claimId: string;
-};
-
 export type AlertState = {
   gone?: boolean;
   goneAt?: string;
-  goneVersion?: number;
+  goneVersion?: string | number;
   lastSentByPin?: Record<string, number>;
-  inFlightByPin?: Record<string, PinClaim>;
   lastDeliveryStatus?: number;
   lastDeliveryAt?: string;
 };
@@ -61,6 +55,8 @@ const subKey = (id: string) => "entitlements/sub-" + id + ".json";
 const piKey = (id: string) => "entitlements/pi-" + id + ".json";
 const chKey = (id: string) => "entitlements/ch-" + id + ".json";
 const inKey = (id: string) => "entitlements/in-" + id + ".json";
+const refundReconcileKey = (eventId: string) => "reconcile/refund/" + eventId + ".json";
+const lateSeasonReconcileKey = (eventId: string) => "reconcile/late-season/" + eventId + ".json";
 export const activeAlertKey = (token: string) => "alerts/active/" + token + ".json";
 export const alertStateKey = (token: string) => "alerts/state/" + token + ".json";
 
@@ -69,11 +65,26 @@ const subPattern = /^sub_[a-zA-Z0-9_]{1,240}$/;
 const piPattern = /^pi_[a-zA-Z0-9_]{1,240}$/;
 const chPattern = /^ch_[a-zA-Z0-9_]{1,240}$/;
 const inPattern = /^in_[a-zA-Z0-9_]{1,240}$/;
+const eventIdPattern = /^evt_[a-zA-Z0-9_]{1,240}$/;
 const encoder = new TextEncoder();
+
+export function subscriptionVersionOf(alert: Pick<ActiveAlert, "subscriptionVersion">): string {
+  return alert.subscriptionVersion !== undefined ? String(alert.subscriptionVersion) : "1";
+}
 
 export function isSubscriptionGone(state: AlertState, alert: Pick<ActiveAlert, "subscriptionVersion">): boolean {
   if (!state.gone) return false;
-  return state.goneVersion === undefined || state.goneVersion === (alert.subscriptionVersion ?? 1);
+  return state.goneVersion === undefined || String(state.goneVersion) === subscriptionVersionOf(alert);
+}
+
+async function webhookCorrelationId(
+  event: { id?: unknown; type: string },
+  objectId: string | undefined,
+): Promise<string> {
+  if (typeof event.id === "string" && eventIdPattern.test(event.id)) return event.id;
+  const digest = await crypto.subtle.digest("SHA-256", encoder.encode(`${event.type}:${objectId ?? ""}`));
+  const hex = [...new Uint8Array(digest).subarray(0, 12)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return "evt_hash_" + hex;
 }
 
 async function signed(header: string, raw: string, secret: string): Promise<boolean> {
@@ -238,31 +249,12 @@ async function stripeGetJson<T>(path: string, stripeKey: string): Promise<T | nu
   return res.json<T>();
 }
 
-async function resolveSubscriptionFromStripe(
-  stripeKey: string,
-  { invoiceId, piId, chId }: { invoiceId: string | null; piId: string | null; chId: string | null },
-): Promise<{ invoiceId: string | null; subscriptionId: string | null }> {
-  let resolvedInvoiceId = invoiceId;
-  if (!resolvedInvoiceId && piId) {
-    const list = await stripeGetJson<{ data?: StripeInvoicePayment[] }>(
-      `/v1/invoice_payments?payment[type]=payment_intent&payment[payment_intent]=${encodeURIComponent(piId)}&limit=1`,
-      stripeKey,
-    );
-    resolvedInvoiceId = stripeId(list?.data?.[0]?.invoice, inPattern);
-  }
-  if (!resolvedInvoiceId && chId) {
-    const list = await stripeGetJson<{ data?: StripeInvoicePayment[] }>(
-      `/v1/invoice_payments?payment[type]=charge&payment[charge]=${encodeURIComponent(chId)}&limit=1`,
-      stripeKey,
-    );
-    resolvedInvoiceId = stripeId(list?.data?.[0]?.invoice, inPattern);
-  }
-  if (!resolvedInvoiceId) return { invoiceId: null, subscriptionId: null };
-  const invoice = await stripeGetJson<StripeObject>(`/v1/invoices/${encodeURIComponent(resolvedInvoiceId)}`, stripeKey);
-  return {
-    invoiceId: resolvedInvoiceId,
-    subscriptionId: invoice ? extractInvoiceSubscription(invoice) : null,
-  };
+async function lookupInvoiceIdByPaymentIntent(stripeKey: string, piId: string): Promise<string | null> {
+  const list = await stripeGetJson<{ data?: StripeInvoicePayment[] }>(
+    `/v1/invoice_payments?payment[type]=payment_intent&payment[payment_intent]=${encodeURIComponent(piId)}&limit=1`,
+    stripeKey,
+  );
+  return stripeId(list?.data?.[0]?.invoice, inPattern);
 }
 
 async function indexInvoicePayment(bucket: R2Bucket, invoice: StripeObject): Promise<void> {
@@ -298,11 +290,17 @@ async function indexInvoicePayment(bucket: R2Bucket, invoice: StripeObject): Pro
   if (earlyRefundAt) await revokeSubscription(bucket, subscriptionId, earlyRefundAt);
 }
 
-async function handleFullRefund(bucket: R2Bucket, charge: StripeObject, stripeKey: string | undefined): Promise<void> {
+async function handleFullRefund(
+  bucket: R2Bucket,
+  charge: StripeObject,
+  stripeKey: string | undefined,
+  eventId: string,
+  live: boolean,
+): Promise<void> {
   const refundedAt = new Date(Date.now()).toISOString();
-  const piId = stripeId(charge.payment_intent, piPattern);
+  let piId = stripeId(charge.payment_intent, piPattern);
   const chId = stripeId(charge.id, chPattern);
-  const invoiceId = stripeId(charge.invoice, inPattern);
+  let resolvedInvoiceId = stripeId(charge.invoice, inPattern);
 
   let matched = false;
   if (piId) {
@@ -313,8 +311,8 @@ async function handleFullRefund(bucket: R2Bucket, charge: StripeObject, stripeKe
     const chRef = await mergePaymentRef(bucket, chKey(chId), { refundedAt });
     if (await applyPaymentRefRevocation(bucket, chRef, chRef.refundedAt ?? refundedAt)) matched = true;
   }
-  if (invoiceId) {
-    const invRef = await mergePaymentRef(bucket, inKey(invoiceId), { refundedAt });
+  if (resolvedInvoiceId) {
+    const invRef = await mergePaymentRef(bucket, inKey(resolvedInvoiceId), { refundedAt });
     if (await applyPaymentRefRevocation(bucket, invRef, invRef.refundedAt ?? refundedAt)) matched = true;
   }
 
@@ -328,22 +326,88 @@ async function handleFullRefund(bucket: R2Bucket, charge: StripeObject, stripeKe
     if (await revokeSession(bucket, metaSession, refundedAt)) matched = true;
   }
 
-  if (!matched && stripeKey && (invoiceId || piId || chId)) {
-    const resolved = await resolveSubscriptionFromStripe(stripeKey, { invoiceId, piId, chId });
-    if (resolved.subscriptionId) {
-      if (resolved.invoiceId)
-        await mergePaymentRef(bucket, inKey(resolved.invoiceId), {
-          subscriptionId: resolved.subscriptionId,
-          refundedAt,
-        });
-      if (piId) await mergePaymentRef(bucket, piKey(piId), { subscriptionId: resolved.subscriptionId, refundedAt });
-      if (chId) await mergePaymentRef(bucket, chKey(chId), { subscriptionId: resolved.subscriptionId, refundedAt });
-      await revokeSubscription(bucket, resolved.subscriptionId, refundedAt);
+  if (!matched && stripeKey && (resolvedInvoiceId || piId || chId)) {
+    if (!resolvedInvoiceId && piId) {
+      resolvedInvoiceId = await lookupInvoiceIdByPaymentIntent(stripeKey, piId);
     }
+    if (!resolvedInvoiceId && chId) {
+      const chargeDetail = await stripeGetJson<StripeObject>(`/v1/charges/${encodeURIComponent(chId)}`, stripeKey);
+      if (chargeDetail) {
+        resolvedInvoiceId = stripeId(chargeDetail.invoice, inPattern);
+        const detailSub = stripeId(chargeDetail.metadata?.["subscription_id"], subPattern);
+        if (detailSub) {
+          await revokeSubscription(bucket, detailSub, refundedAt);
+          matched = true;
+        }
+        const detailSession = stripeId(chargeDetail.metadata?.["session_id"], sessionPattern);
+        if (!matched && detailSession) {
+          if (await revokeSession(bucket, detailSession, refundedAt)) matched = true;
+        }
+        const detailPi = stripeId(chargeDetail.payment_intent, piPattern);
+        if (!matched && detailPi && detailPi !== piId) {
+          piId = detailPi;
+          const piRef = await mergePaymentRef(bucket, piKey(detailPi), { refundedAt });
+          if (await applyPaymentRefRevocation(bucket, piRef, piRef.refundedAt ?? refundedAt)) matched = true;
+          if (!matched && !resolvedInvoiceId) {
+            resolvedInvoiceId = await lookupInvoiceIdByPaymentIntent(stripeKey, detailPi);
+          }
+        }
+      }
+    }
+
+    // Check local R2 invoice mapping first so an invoice-detail 404 cannot skip revocation.
+    if (!matched && resolvedInvoiceId) {
+      const localInvRef = await mergePaymentRef(bucket, inKey(resolvedInvoiceId), { refundedAt });
+      if (await applyPaymentRefRevocation(bucket, localInvRef, localInvRef.refundedAt ?? refundedAt)) {
+        const linkPatch: Partial<PaymentRef> = {
+          refundedAt,
+          ...(localInvRef.subscriptionId ? { subscriptionId: localInvRef.subscriptionId } : {}),
+          ...(localInvRef.sessionId ? { sessionId: localInvRef.sessionId } : {}),
+          ...(localInvRef.token ? { token: localInvRef.token } : {}),
+        };
+        if (piId) await mergePaymentRef(bucket, piKey(piId), linkPatch);
+        if (chId) await mergePaymentRef(bucket, chKey(chId), linkPatch);
+        matched = true;
+      }
+    }
+
+    if (!matched && resolvedInvoiceId) {
+      const invoice = await stripeGetJson<StripeObject>(
+        `/v1/invoices/${encodeURIComponent(resolvedInvoiceId)}`,
+        stripeKey,
+      );
+      const subscriptionId = invoice ? extractInvoiceSubscription(invoice) : null;
+      if (subscriptionId) {
+        await mergePaymentRef(bucket, inKey(resolvedInvoiceId), { subscriptionId, refundedAt });
+        if (piId) await mergePaymentRef(bucket, piKey(piId), { subscriptionId, refundedAt });
+        if (chId) await mergePaymentRef(bucket, chKey(chId), { subscriptionId, refundedAt });
+        await revokeSubscription(bucket, subscriptionId, refundedAt);
+        matched = true;
+      }
+    }
+  }
+
+  if (!matched) {
+    await create(bucket, refundReconcileKey(eventId), {
+      eventId,
+      livemode: live,
+      recordedAt: refundedAt,
+      chargeId: chId,
+      paymentIntentId: piId,
+      invoiceId: resolvedInvoiceId,
+    });
+    console.warn(
+      JSON.stringify({
+        event: "stripe.webhook.unresolved_refund",
+        eventId,
+        livemode: live,
+      }),
+    );
+    throw new Error("Unresolved full refund");
   }
 }
 
-async function grant(bucket: R2Bucket, session: StripeObject, live: boolean): Promise<void> {
+async function grant(bucket: R2Bucket, session: StripeObject, live: boolean, eventId: string): Promise<void> {
   const { id, metadata } = session;
   const plan = metadata?.["plan"];
   const setupId = metadata?.["setup_id"];
@@ -371,7 +435,7 @@ async function grant(bucket: R2Bucket, session: StripeObject, live: boolean): Pr
     console.warn(
       JSON.stringify({
         event: "stripe.webhook.missing_setup",
-        sessionId: id,
+        eventId,
         plan,
         livemode: live,
       }),
@@ -446,12 +510,21 @@ async function grant(bucket: R2Bucket, session: StripeObject, live: boolean): Pr
 
   await create(bucket, tokenKey(access.token), access);
 
-  // Late-completed winter season passes record the expired entitlement without activating push delivery.
+  // Late-completed winter season passes persist a reconciliation record without activating push delivery.
   if (!monthly && Date.now() >= Date.parse(passEnd) + 1000) {
+    await create(bucket, lateSeasonReconcileKey(eventId), {
+      eventId,
+      plan,
+      livemode: live,
+      recordedAt: new Date(Date.now()).toISOString(),
+      expiresAt: passEnd,
+      token: access.token,
+      paymentIntentId: access.paymentIntentId,
+    });
     console.warn(
       JSON.stringify({
         event: "stripe.webhook.late_season_pass",
-        sessionId: id,
+        eventId,
         livemode: live,
       }),
     );
@@ -470,7 +543,7 @@ async function grant(bucket: R2Bucket, session: StripeObject, live: boolean): Pr
     expiresAt: access.expiresAt,
     setupId: setup.setupId,
     subscription: setup.subscription,
-    subscriptionVersion: 1,
+    subscriptionVersion: crypto.randomUUID(),
     maskedEndpoint: setup.maskedEndpoint,
     pins: setup.pins,
     aurora: setup.aurora,
@@ -482,7 +555,7 @@ async function grant(bucket: R2Bucket, session: StripeObject, live: boolean): Pr
 }
 
 export async function webhook(request: Request, env: AlertsEnv): Promise<Response> {
-  const { stripeKey, mode } = resolveStripe(env, request.url);
+  const { stripeKey, mode } = resolveStripe(env);
   const secret = env.STRIPE_WEBHOOK_SECRET;
   const bucket = env.SKY;
   const header = request.headers.get("stripe-signature");
@@ -490,7 +563,7 @@ export async function webhook(request: Request, env: AlertsEnv): Promise<Respons
   if (!header || !secret || !mode || Number(request.headers.get("content-length")) > 1048576) return invalid();
   const raw = await request.text();
   if (raw.length > 1048576 || !(await signed(header, raw, secret))) return invalid();
-  let event: { type: string; livemode?: boolean; data: { object: StripeObject } };
+  let event: { id?: string; type: string; livemode?: boolean; data: { object: StripeObject } };
   try {
     event = JSON.parse(raw);
   } catch {
@@ -506,9 +579,10 @@ export async function webhook(request: Request, env: AlertsEnv): Promise<Respons
   )
     return invalid();
   if (!bucket) return new Response(null, { status: 503 });
+  const eventId = await webhookCorrelationId(event, typeof object.id === "string" ? object.id : undefined);
   try {
     if (event.type === "checkout.session.completed" || event.type === "checkout.session.async_payment_succeeded")
-      await grant(bucket, object, live);
+      await grant(bucket, object, live, eventId);
     if (event.type === "invoice.paid" || event.type === "invoice.payment_succeeded")
       await indexInvoicePayment(bucket, object);
     if (event.type === "customer.subscription.deleted" && object.id && subPattern.test(object.id))
@@ -527,7 +601,7 @@ export async function webhook(request: Request, env: AlertsEnv): Promise<Respons
           typeof object.amount_refunded === "number" &&
           object.amount > 0 &&
           object.amount_refunded >= object.amount);
-      if (fullRefund) await handleFullRefund(bucket, object, stripeKey);
+      if (fullRefund) await handleFullRefund(bucket, object, stripeKey, eventId, live);
     }
     return Response.json({ received: true });
   } catch {
@@ -597,9 +671,9 @@ export async function isAlertStillEntitled(
   return "active";
 }
 
-export async function entitlement(params: URLSearchParams, env: AlertsEnv, requestUrl?: string): Promise<Response> {
+export async function entitlement(params: URLSearchParams, env: AlertsEnv): Promise<Response> {
   const bucket = env.SKY;
-  const { mode } = resolveStripe(env, requestUrl);
+  const { mode } = resolveStripe(env);
   const id = params.get("session_id"),
     token = params.get("token");
   if (id === null ? !token || !uuidPattern.test(token) : token !== null || !sessionPattern.test(id))

@@ -2,6 +2,7 @@ import {
   parseSetupInput,
   privateJson,
   readBoundedJson,
+  readiness,
   resolveStripe,
   setupKey,
   uuidPattern,
@@ -13,6 +14,7 @@ import {
   alertStateKey,
   isAlertStillEntitled,
   isSubscriptionGone,
+  subscriptionVersionOf,
   updateEntitlementEndpoint,
   verifyActiveEntitlement,
   type ActiveAlert,
@@ -31,7 +33,6 @@ import { locations } from "./web/locations.js";
 import { read, sun } from "./web/sky.js";
 
 const cooldownMs = 6 * 3600 * 1000;
-const inFlightTtlMs = 2 * 60 * 1000;
 const defaultConcurrency = 8;
 
 function pinDisplay(lat: number, lon: number): { label: string; url: string } {
@@ -43,29 +44,58 @@ function pinDisplay(lat: number, lon: number): { label: string; url: string } {
 async function readAlert(bucket: R2Bucket, token: string): Promise<ActiveAlert | null> {
   const obj = await bucket.get(activeAlertKey(token));
   if (!obj) return null;
-  try {
-    const data = await obj.json<ActiveAlert>();
-    return data && typeof data.token === "string" && Array.isArray(data.pins) ? data : null;
-  } catch {
-    return null;
+  const data = await obj.json<unknown>();
+  if (
+    !data ||
+    typeof data !== "object" ||
+    Array.isArray(data) ||
+    typeof (data as ActiveAlert).token !== "string" ||
+    !Array.isArray((data as ActiveAlert).pins)
+  ) {
+    throw new Error("Invalid active alert");
   }
+  return data as ActiveAlert;
+}
+
+async function readAlertState(
+  bucket: R2Bucket,
+  token: string,
+): Promise<{ file: R2ObjectBody | null; state: AlertState }> {
+  const file = await bucket.get(alertStateKey(token));
+  if (!file) return { file: null, state: {} };
+  const parsed = await file.json<unknown>();
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Invalid alert state");
+  }
+  return { file, state: parsed as AlertState };
 }
 
 async function updateAlertStateCas<T>(
   bucket: R2Bucket,
   token: string,
   mutator: (state: AlertState) => { write: boolean; next: AlertState; result: T },
+  options?: { retries?: number; retryDelayMs?: number },
 ): Promise<T> {
   const key = alertStateKey(token);
-  for (let attempt = 0; attempt < 5; attempt++) {
-    const file = await bucket.get(key);
-    const current: AlertState = (await file?.json<AlertState>().catch(() => undefined)) ?? {};
-    const { write, next, result } = mutator(current);
-    if (!write) return result;
-    const saved = await bucket.put(key, JSON.stringify(next), {
-      onlyIf: file ? { etagMatches: file.etag } : new Headers({ "If-None-Match": "*" }),
-    });
-    if (saved !== null) return result;
+  const maxAttempts = options?.retries ?? 5;
+  const baseDelayMs = options?.retryDelayMs ?? 0;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      const { file, state } = await readAlertState(bucket, token);
+      const { write, next, result } = mutator(state);
+      if (!write) return result;
+      const saved = await bucket.put(key, JSON.stringify(next), {
+        onlyIf: file ? { etagMatches: file.etag } : new Headers({ "If-None-Match": "*" }),
+      });
+      if (saved !== null) return result;
+    } catch (err) {
+      // Fail closed immediately on malformed state JSON; retry transient R2 write errors when backoff is enabled.
+      if (err instanceof SyntaxError || (err instanceof Error && err.message === "Invalid alert state")) throw err;
+      if (attempt === maxAttempts - 1 || baseDelayMs <= 0) throw err;
+    }
+    if (baseDelayMs > 0 && attempt < maxAttempts - 1) {
+      await new Promise((resolve) => setTimeout(resolve, baseDelayMs * (attempt + 1)));
+    }
   }
   throw new Error("Alert state contention");
 }
@@ -73,53 +103,52 @@ async function updateAlertStateCas<T>(
 async function recordPushGoneIfVersionMatches(
   bucket: R2Bucket,
   token: string,
-  expectedVersion: number,
+  expectedVersion: string,
   status: number,
   now: number,
-  claim?: { pinKey: string; claimId: string },
 ): Promise<boolean> {
   const latestAlert = await readAlert(bucket, token);
-  const stillSameVersion = Boolean(latestAlert && (latestAlert.subscriptionVersion ?? 1) === expectedVersion);
-  await updateAlertStateCas(bucket, token, (current) => {
-    const nextInFlight = { ...current.inFlightByPin };
-    if (claim && nextInFlight[claim.pinKey]?.claimId === claim.claimId) delete nextInFlight[claim.pinKey];
-    const next: AlertState = {
-      ...current,
-      lastDeliveryStatus: status,
-      lastDeliveryAt: new Date(now).toISOString(),
-      ...(Object.keys(nextInFlight).length ? { inFlightByPin: nextInFlight } : {}),
-    };
-    if (!Object.keys(nextInFlight).length) delete next.inFlightByPin;
-    if (stillSameVersion) {
-      next.gone = true;
-      next.goneAt = new Date(now).toISOString();
-      next.goneVersion = expectedVersion;
-    }
-    return { write: true, next, result: stillSameVersion };
-  });
+  const stillSameVersion = Boolean(latestAlert && subscriptionVersionOf(latestAlert) === expectedVersion);
+  await updateAlertStateCas(
+    bucket,
+    token,
+    (current) => {
+      const next: AlertState = {
+        ...current,
+        lastDeliveryStatus: status,
+        lastDeliveryAt: new Date(now).toISOString(),
+      };
+      if (stillSameVersion) {
+        next.gone = true;
+        next.goneAt = new Date(now).toISOString();
+        next.goneVersion = expectedVersion;
+      }
+      return { write: true, next, result: stillSameVersion };
+    },
+    { retries: 4, retryDelayMs: 25 },
+  );
   return stillSameVersion;
 }
 
-export async function registerPush(
-  request: Request,
-  bucket: R2Bucket | undefined,
-  limiter?: RateLimit,
-): Promise<Response> {
-  const parsed = await readBoundedJson(request, limiter);
+export async function registerPush(request: Request, env: AlertsEnv): Promise<Response> {
+  const parsed = await readBoundedJson(request, env.WAITLIST_LIMITER);
   if (!parsed.ok) return parsed.response;
   const setupInput = await parseSetupInput(parsed.data);
   if (!setupInput)
     return privateJson({ error: "Check your browser push subscription, UK/Nordics pins and alert thresholds." }, 400);
-  if (!bucket) return privateJson({ error: "Alert setup is unavailable right now. Try again shortly." }, 503);
+  if (!env.SKY) return privateJson({ error: "Alert setup is unavailable right now. Try again shortly." }, 503);
 
+  const state = await readiness(env);
   const setupId = crypto.randomUUID();
   const record: AlertSetup = {
     setupId,
     createdAt: new Date(Date.now()).toISOString(),
     ...setupInput,
+    ...(state.vapid ? { vapidPublicKey: state.vapid.config.publicKey } : {}),
+    ...(state.mode ? { mode: state.mode } : {}),
   };
   try {
-    await bucket.put(setupKey(setupId), JSON.stringify(record), {
+    await env.SKY.put(setupKey(setupId), JSON.stringify(record), {
       onlyIf: new Headers({ "If-None-Match": "*" }),
       httpMetadata: { contentType: "application/json" },
     });
@@ -140,7 +169,7 @@ export async function sendTestAlert(
   if (typeof token !== "string" || !uuidPattern.test(token))
     return privateJson({ error: "Provide a valid access token." }, 400);
 
-  const { mode } = resolveStripe(env, request.url);
+  const { mode } = resolveStripe(env);
   const vapid = await resolveVapidConfig(env);
   if (!env.SKY || !mode || !vapid)
     return privateJson({ error: "Alert delivery is unavailable right now. Try again shortly." }, 503);
@@ -162,9 +191,13 @@ export async function sendTestAlert(
     return privateJson({ error: messages[check.reason] }, check.status);
   }
 
-  const expectedVersion = check.active.subscriptionVersion ?? 1;
-  const stateObj = await env.SKY.get(alertStateKey(token)).catch(() => null);
-  const state = (await stateObj?.json<AlertState>().catch(() => undefined)) ?? {};
+  const expectedVersion = subscriptionVersionOf(check.active);
+  let state: AlertState;
+  try {
+    state = (await readAlertState(env.SKY, token)).state;
+  } catch {
+    return privateJson({ error: "Could not read alert delivery state right now. Try again shortly." }, 503);
+  }
   if (isSubscriptionGone(state, check.active)) {
     return privateJson(
       {
@@ -240,7 +273,7 @@ export async function updatePushSubscription(request: Request, env: AlertsEnv): 
   const subscription = await validatePushSubscription(parsed.data["subscription"]);
   if (!subscription) return privateJson({ error: "Provide a valid browser push subscription." }, 400);
 
-  const { mode } = resolveStripe(env, request.url);
+  const { mode } = resolveStripe(env);
   if (!env.SKY || !mode) return privateJson({ error: "Alert updates are unavailable right now." }, 503);
 
   let check;
@@ -252,21 +285,46 @@ export async function updatePushSubscription(request: Request, env: AlertsEnv): 
   if (!check.ok) return privateJson({ error: "This alert plan is not active." }, check.status);
 
   const maskedEndpoint = maskPushEndpoint(subscription.endpoint);
-  const nextVersion = (check.active.subscriptionVersion ?? 1) + 1;
+  const alertKey = activeAlertKey(token);
   try {
-    const updatedAlert: ActiveAlert = {
-      ...check.active,
-      subscription,
-      subscriptionVersion: nextVersion,
-      maskedEndpoint,
-      updatedAt: new Date(Date.now()).toISOString(),
-    };
-    await env.SKY.put(activeAlertKey(token), JSON.stringify(updatedAlert));
+    let nextVersion: string | null = null;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const currentFile = await env.SKY.get(alertKey);
+      if (!currentFile) return privateJson({ error: "This alert plan is not active." }, 403);
+      const currentActive = await currentFile.json<ActiveAlert>();
+      const candidateVersion = crypto.randomUUID();
+      const updatedAlert: ActiveAlert = {
+        ...currentActive,
+        subscription,
+        subscriptionVersion: candidateVersion,
+        maskedEndpoint,
+        updatedAt: new Date(Date.now()).toISOString(),
+      };
+      const saved = await env.SKY.put(alertKey, JSON.stringify(updatedAlert), {
+        onlyIf: { etagMatches: currentFile.etag },
+      });
+      if (saved !== null) {
+        nextVersion = candidateVersion;
+        break;
+      }
+    }
+    if (!nextVersion) {
+      return privateJson({ error: "Your browser subscription changed concurrently. Try again." }, 409);
+    }
     await updateEntitlementEndpoint(env.SKY, check.access, maskedEndpoint);
-    await updateAlertStateCas(env.SKY, token, (current) => {
-      const { gone: _gone, goneAt: _goneAt, goneVersion: _goneVersion, ...preserved } = current;
-      return { write: true, next: preserved, result: undefined };
-    });
+    await updateAlertStateCas(
+      env.SKY,
+      token,
+      (current) => {
+        // Only clear gone flags belonging to older subscription generations.
+        if (current.gone && current.goneVersion !== undefined && String(current.goneVersion) === nextVersion) {
+          return { write: false, next: current, result: undefined };
+        }
+        const { gone: _gone, goneAt: _goneAt, goneVersion: _goneVersion, ...preserved } = current;
+        return { write: true, next: preserved, result: undefined };
+      },
+      { retries: 4, retryDelayMs: 25 },
+    );
     return privateJson({ ok: true, maskedEndpoint });
   } catch {
     return privateJson({ error: "Could not update your browser subscription right now." }, 503);
@@ -279,6 +337,7 @@ export type DispatchOptions = {
   fetcher?: typeof fetch | undefined;
   allowedOrigins?: readonly string[] | undefined;
   concurrency?: number | undefined;
+  cleanupRetryDelayMs?: number | undefined;
 };
 
 export type DispatchSummary = {
@@ -287,6 +346,14 @@ export type DispatchSummary = {
   skipped: number;
   gone: number;
   failed: number;
+};
+
+type EligiblePin = {
+  pinKey: string;
+  lat: number;
+  lon: number;
+  aurora: number;
+  cloud: number;
 };
 
 export async function dispatchAlerts(
@@ -305,6 +372,7 @@ export async function dispatchAlerts(
     return summary;
   const now = options.now ?? Date.now();
   const concurrency = Math.max(1, options.concurrency ?? defaultConcurrency);
+  const cleanupRetryDelayMs = options.cleanupRetryDelayMs ?? 25;
 
   const keys: string[] = [];
   let cursor: string | undefined;
@@ -345,10 +413,7 @@ export async function dispatchAlerts(
       return;
     }
 
-    let sentAny = false;
-    let markedGone = false;
-    let failedAny = false;
-
+    const eligible: EligiblePin[] = [];
     for (const pinKey of alert.pins) {
       const parsedPin = parseGridPin(pinKey);
       if (!parsedPin) continue;
@@ -356,8 +421,58 @@ export async function dispatchAlerts(
       if (sun(parsedPin.lat, parsedPin.lon, now) > -18) continue;
       const reading = read(snapshot, parsedPin.lat, parsedPin.lon, 0, false);
       if (reading.aurora < alert.aurora || reading.cloud > alert.cloud) continue;
+      eligible.push({ pinKey, lat: parsedPin.lat, lon: parsedPin.lon, aurora: reading.aurora, cloud: reading.cloud });
+    }
+    if (!eligible.length) {
+      summary.skipped++;
+      return;
+    }
 
-      // Re-verify active alert & entitlement immediately before each pin send so mid-batch revocations halt delivery.
+    // Claim all matching non-cooldown pins in ONE conditional R2 write using the 6h cooldown timestamp directly,
+    // so successful 2xx sends need zero follow-up R2 writes and stay within R2's 1-write/sec-per-key limit.
+    const claim = await updateAlertStateCas<{ status: "claimed" | "gone" | "cooldown"; pins: EligiblePin[] }>(
+      bucket,
+      alert.token,
+      (current) => {
+        if (isSubscriptionGone(current, alert))
+          return { write: false, next: current, result: { status: "gone", pins: [] } };
+        const claimed: EligiblePin[] = [];
+        const nextLastSent: Record<string, number> = { ...current.lastSentByPin };
+        for (const pin of eligible) {
+          const lastSent = nextLastSent[pin.pinKey];
+          if (typeof lastSent === "number" && now - lastSent < cooldownMs) continue;
+          nextLastSent[pin.pinKey] = now;
+          claimed.push(pin);
+        }
+        if (!claimed.length) return { write: false, next: current, result: { status: "cooldown", pins: [] } };
+        return {
+          write: true,
+          next: {
+            ...current,
+            lastSentByPin: nextLastSent,
+            lastDeliveryAt: new Date(now).toISOString(),
+          },
+          result: { status: "claimed", pins: claimed },
+        };
+      },
+    );
+
+    if (claim.status !== "claimed") {
+      summary.skipped++;
+      return;
+    }
+
+    let sentAny = false;
+    let markedGone = false;
+    let failedAny = false;
+    const transientFailedPins: string[] = [];
+    let lastFailureStatus: number | undefined;
+    let goneInfo: { version: string; status: number; pinIndex: number } | null = null;
+
+    for (let idx = 0; idx < claim.pins.length; idx++) {
+      const pin = claim.pins[idx]!;
+      // Re-verify active alert & entitlement immediately before each push so revocations landing during
+      // the single claim write or an earlier pin halt delivery before transport.
       const currentAlert = await readAlert(bucket, alert.token);
       if (!currentAlert) break;
       const currentStatus = await isAlertStillEntitled(bucket, currentAlert, options.mode, now);
@@ -367,46 +482,14 @@ export async function dispatchAlerts(
       }
       if (currentStatus === "skip") break;
 
-      const subscriptionVersion = currentAlert.subscriptionVersion ?? 1;
-      const claimId = crypto.randomUUID();
-      const claimOutcome = await updateAlertStateCas<"claimed" | "gone" | "cooldown" | "inflight">(
-        bucket,
-        alert.token,
-        (current) => {
-          if (isSubscriptionGone(current, currentAlert)) return { write: false, next: current, result: "gone" };
-          const lastSent = current.lastSentByPin?.[pinKey];
-          if (typeof lastSent === "number" && now - lastSent < cooldownMs)
-            return { write: false, next: current, result: "cooldown" };
-          const existingClaim = current.inFlightByPin?.[pinKey];
-          if (existingClaim && now - existingClaim.claimedAt < inFlightTtlMs)
-            return { write: false, next: current, result: "inflight" };
-          return {
-            write: true,
-            next: {
-              ...current,
-              inFlightByPin: {
-                ...current.inFlightByPin,
-                [pinKey]: { claimedAt: now, claimId },
-              },
-            },
-            result: "claimed",
-          };
-        },
-      );
-
-      if (claimOutcome === "gone") {
-        markedGone = true;
-        break;
-      }
-      if (claimOutcome !== "claimed") continue;
-
-      const { label, url } = pinDisplay(parsedPin.lat, parsedPin.lon);
+      const currentVersion = subscriptionVersionOf(currentAlert);
+      const { label, url } = pinDisplay(pin.lat, pin.lon);
       const result = await sendWebPush(
         currentAlert.subscription,
         {
           title: `Clear-sky aurora alert: ${label}`,
-          body: `${Math.round(reading.aurora)}% aurora, ${Math.round(reading.cloud)}% cloud, dark sky now.`,
-          tag: `clearsky-${pinKey}`,
+          body: `${Math.round(pin.aurora)}% aurora, ${Math.round(pin.cloud)}% cloud, dark sky now.`,
+          tag: `clearsky-${pin.pinKey}`,
           url,
         },
         vapid,
@@ -414,53 +497,72 @@ export async function dispatchAlerts(
       );
 
       if (result.ok) {
-        await updateAlertStateCas(bucket, alert.token, (current) => {
-          const nextInFlight = { ...current.inFlightByPin };
-          if (nextInFlight[pinKey]?.claimId === claimId) delete nextInFlight[pinKey];
-          const next: AlertState = {
-            ...current,
-            lastSentByPin: { ...current.lastSentByPin, [pinKey]: now },
-            lastDeliveryStatus: result.status,
-            lastDeliveryAt: new Date(now).toISOString(),
-            ...(Object.keys(nextInFlight).length ? { inFlightByPin: nextInFlight } : {}),
-          };
-          if (!Object.keys(nextInFlight).length) delete next.inFlightByPin;
-          return { write: true, next, result: undefined };
-        });
         summary.sent++;
         sentAny = true;
       } else if (result.gone) {
-        const applied = await recordPushGoneIfVersionMatches(
+        goneInfo = { version: currentVersion, status: result.status, pinIndex: idx };
+        break;
+      } else {
+        transientFailedPins.push(pin.pinKey);
+        lastFailureStatus = result.status;
+        summary.failed++;
+        failedAny = true;
+      }
+    }
+
+    // Only perform a follow-up R2 write when releasing transiently failed pins or recording a version-matched 404/410.
+    if (transientFailedPins.length > 0 || goneInfo !== null) {
+      try {
+        let markGone = false;
+        const pinsToRelease = [...transientFailedPins];
+        if (goneInfo) {
+          const latestAlert = await readAlert(bucket, alert.token);
+          markGone = Boolean(latestAlert && subscriptionVersionOf(latestAlert) === goneInfo.version);
+          if (!markGone) {
+            // Stale 410 after reconnect: release cooldown for this and remaining unsent pins so the new endpoint retries.
+            for (const unsent of claim.pins.slice(goneInfo.pinIndex)) pinsToRelease.push(unsent.pinKey);
+            summary.failed++;
+            failedAny = true;
+          }
+        }
+        const statusToRecord = goneInfo ? goneInfo.status : lastFailureStatus;
+        await updateAlertStateCas(
           bucket,
           alert.token,
-          subscriptionVersion,
-          result.status,
-          now,
-          { pinKey, claimId },
+          (current) => {
+            const nextLastSent: Record<string, number> = { ...current.lastSentByPin };
+            for (const pinKey of pinsToRelease) {
+              if (nextLastSent[pinKey] === now) delete nextLastSent[pinKey];
+            }
+            const next: AlertState = {
+              ...current,
+              lastDeliveryAt: new Date(now).toISOString(),
+              ...(statusToRecord !== undefined ? { lastDeliveryStatus: statusToRecord } : {}),
+              ...(Object.keys(nextLastSent).length ? { lastSentByPin: nextLastSent } : {}),
+            };
+            if (!Object.keys(nextLastSent).length) delete next.lastSentByPin;
+            if (markGone && goneInfo) {
+              next.gone = true;
+              next.goneAt = new Date(now).toISOString();
+              next.goneVersion = goneInfo.version;
+            }
+            return { write: true, next, result: undefined };
+          },
+          { retries: 4, retryDelayMs: cleanupRetryDelayMs },
         );
-        if (applied) {
+        if (markGone) {
           summary.gone++;
           markedGone = true;
-          break;
         }
+      } catch (err) {
         summary.failed++;
         failedAny = true;
-      } else {
-        // Transient error: clear in-flight claim without setting cooldown so the next 5-minute tick can retry.
-        await updateAlertStateCas(bucket, alert.token, (current) => {
-          const nextInFlight = { ...current.inFlightByPin };
-          if (nextInFlight[pinKey]?.claimId === claimId) delete nextInFlight[pinKey];
-          const next: AlertState = {
-            ...current,
-            lastDeliveryStatus: result.status,
-            lastDeliveryAt: new Date(now).toISOString(),
-            ...(Object.keys(nextInFlight).length ? { inFlightByPin: nextInFlight } : {}),
-          };
-          if (!Object.keys(nextInFlight).length) delete next.inFlightByPin;
-          return { write: true, next, result: undefined };
-        });
-        summary.failed++;
-        failedAny = true;
+        console.error(
+          JSON.stringify({
+            event: "alerts.dispatch.state_cleanup_failed",
+            error: err instanceof Error ? err.name : "Error",
+          }),
+        );
       }
     }
 

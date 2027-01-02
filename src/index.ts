@@ -2,7 +2,6 @@ import relief from "./web/relief.jpg?inline";
 import { dispatchAlerts, registerPush, sendTestAlert, updatePushSubscription } from "./alerts";
 import { entitlement, webhook } from "./entitlements";
 import { alertsConfig, checkout, readiness } from "./checkout";
-import { DEFAULT_VAPID_SUBJECT } from "./push";
 import preview from "./web/og.png?inline";
 import { faviconIco } from "./favicon";
 import faviconSvg from "./web/favicon.svg?raw";
@@ -61,7 +60,7 @@ export default {
     if (!env.SKY) return;
     const snapshot = await archive(env.SKY);
     if (!snapshot || snapshot.mode !== "live") return;
-    const state = await readiness(env, env.VAPID_SUBJECT ?? DEFAULT_VAPID_SUBJECT);
+    const state = await readiness(env);
     if (!state.ready || !state.mode || !state.vapid) {
       console.warn(JSON.stringify({ event: "alerts.dispatch.skipped", reason: "delivery_not_ready" }));
       return;
@@ -74,7 +73,7 @@ export default {
     const path = url.pathname;
     if (path === "/api/alerts/register-push") {
       if (request.method !== "POST") return new Response(null, { status: 405, headers: { Allow: "POST" } });
-      return registerPush(request, env.SKY, env.WAITLIST_LIMITER);
+      return registerPush(request, env);
     }
     if (path === "/api/alerts/test") {
       if (request.method !== "POST") return new Response(null, { status: 405, headers: { Allow: "POST" } });
@@ -89,10 +88,10 @@ export default {
       return checkout(request, env);
     }
     if (path === "/api/stripe/webhook" && request.method === "POST") return webhook(request, env);
-    if (path === "/api/entitlement" && request.method === "GET") return entitlement(url.searchParams, env, request.url);
+    if (path === "/api/entitlement" && request.method === "GET") return entitlement(url.searchParams, env);
     const head = request.method === "HEAD";
     if (!head && request.method !== "GET") return new Response(null, { status: 405 });
-    if (path === "/api/alerts/config") return alertsConfig(env, head, request.url);
+    if (path === "/api/alerts/config") return alertsConfig(env, head);
     if (path === "/sw.js") {
       return new Response(head ? null : serviceWorker, {
         headers: {

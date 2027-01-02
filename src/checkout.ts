@@ -26,6 +26,8 @@ export type AlertSetup = {
   pins: string[];
   aurora: number;
   cloud: number;
+  vapidPublicKey?: string;
+  mode?: "live" | "test";
 };
 
 export type StripeConfig = {
@@ -50,6 +52,7 @@ const privateHeaders = {
 
 export const uuidPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 export const passEnd = "2027-04-30T23:59:59Z";
+const passEndUnix = Math.floor(Date.parse(passEnd) / 1000);
 export const prices = { season_pass: 900, monthly_alerts: 500 };
 
 export function setupKey(id: string): string {
@@ -124,37 +127,30 @@ function stripeMode(key: string | undefined): "live" | "test" | undefined {
   return mode === "live" || mode === "test" ? mode : undefined;
 }
 
-function isPreviewHost(requestUrl: string | undefined): boolean {
-  if (!requestUrl) return false;
-  const host = URL.parse(requestUrl)?.hostname.toLowerCase();
-  return Boolean(host && host.endsWith(".workers.dev"));
-}
-
-export function resolveStripe(env: AlertsEnv, requestUrl?: string): StripeConfig {
+export function resolveStripe(env: AlertsEnv): StripeConfig {
+  const secretKey = env.STRIPE_SECRET_KEY?.trim();
+  if (secretKey) {
+    const mode = stripeMode(secretKey);
+    return mode ? { stripeKey: secretKey, mode } : { stripeKey: undefined, mode: undefined };
+  }
   const testKey = env.STRIPE_TEST_SECRET_KEY?.trim();
   if (testKey) {
-    // Preview / test binding takes precedence and rejects any non-test key.
     return stripeMode(testKey) === "test"
       ? { stripeKey: testKey, mode: "test" }
       : { stripeKey: undefined, mode: undefined };
   }
-  const secretKey = env.STRIPE_SECRET_KEY?.trim();
-  if (!secretKey) return { stripeKey: undefined, mode: undefined };
-  const mode = stripeMode(secretKey);
-  if (!mode) return { stripeKey: undefined, mode: undefined };
-  if (mode === "live" && isPreviewHost(requestUrl)) return { stripeKey: undefined, mode: undefined };
-  return { stripeKey: secretKey, mode };
+  return { stripeKey: undefined, mode: undefined };
 }
 
-export async function readiness(env: AlertsEnv, requestUrl?: string): Promise<Readiness> {
-  const { stripeKey, mode } = resolveStripe(env, requestUrl);
+export async function readiness(env: AlertsEnv): Promise<Readiness> {
+  const { stripeKey, mode } = resolveStripe(env);
   const vapid = await resolveVapidConfig(env);
   const ready = Boolean(env.SKY && env.STRIPE_WEBHOOK_SECRET && vapid && mode);
   return { stripeKey, mode, vapid, ready };
 }
 
-export async function alertsConfig(env: AlertsEnv, head = false, requestUrl?: string): Promise<Response> {
-  const state = await readiness(env, requestUrl);
+export async function alertsConfig(env: AlertsEnv, head = false): Promise<Response> {
+  const state = await readiness(env);
   const body = {
     mode: state.mode ?? "unavailable",
     ready: state.ready,
@@ -221,10 +217,14 @@ export async function loadValidSetup(
   const record = stored as Record<string, unknown>;
   const valid = await parseSetupInput(record, allowedOrigins);
   if (!valid) return null;
+  const vapidPublicKey = typeof record["vapidPublicKey"] === "string" ? record["vapidPublicKey"] : undefined;
+  const mode = record["mode"] === "live" || record["mode"] === "test" ? record["mode"] : undefined;
   return {
     setupId,
     createdAt: typeof record["createdAt"] === "string" ? record["createdAt"] : new Date(Date.now()).toISOString(),
     ...valid,
+    ...(vapidPublicKey ? { vapidPublicKey } : {}),
+    ...(mode ? { mode } : {}),
   };
 }
 
@@ -241,14 +241,13 @@ export async function checkout(req: Request, env: AlertsEnv): Promise<Response> 
   const setupId = input["setupId"];
   if (typeof setupId !== "string" || !uuidPattern.test(setupId)) return fail("Enable browser alerts before checkout.");
 
-  const state = await readiness(env, req.url);
-  if (!state.ready || !state.mode || !state.stripeKey || !env.SKY)
+  const state = await readiness(env);
+  if (!state.ready || !state.mode || !state.stripeKey || !state.vapid || !env.SKY)
     return fail("Alerts checkout is unavailable right now. Your settings are still here.", 503);
 
   const monthly = plan === "monthly_alerts";
   const nowSec = Math.floor(Date.now() / 1000);
-  const passEndSec = Math.floor(Date.parse(passEnd) / 1000);
-  if (!monthly && nowSec + stripeMinCheckoutExpirySeconds >= passEndSec)
+  if (!monthly && nowSec + stripeMinCheckoutExpirySeconds >= passEndUnix)
     return fail("Winter season pass sales have closed for this season.");
 
   let setup: AlertSetup | null;
@@ -258,6 +257,15 @@ export async function checkout(req: Request, env: AlertsEnv): Promise<Response> 
     return fail("Could not load your alert setup right now. Try again shortly.", 503);
   }
   if (!setup) return fail("Enable browser alerts again before continuing to checkout.");
+  if (setup.vapidPublicKey !== state.vapid.config.publicKey || setup.mode !== state.mode) {
+    return privateJson(
+      {
+        error: "Alert delivery settings changed. Enable browser alerts again before continuing to checkout.",
+        code: "setup_stale",
+      },
+      409,
+    );
+  }
 
   const origin = new URL(req.url).origin;
   const body = new URLSearchParams({
@@ -274,8 +282,9 @@ export async function checkout(req: Request, env: AlertsEnv): Promise<Response> 
   });
   if (monthly) {
     body.set("line_items[0][price_data][recurring][interval]", "month");
-  } else {
-    body.set("expires_at", String(Math.min(nowSec + stripeMaxCheckoutExpirySeconds, passEndSec)));
+  } else if (passEndUnix - nowSec <= stripeMaxCheckoutExpirySeconds) {
+    // Send fixed season-end expires_at only within the final 24h so retries keep identical params.
+    body.set("expires_at", String(passEndUnix));
   }
   try {
     const res = await fetch("https://api.stripe.com/v1/checkout/sessions", {

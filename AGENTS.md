@@ -24,7 +24,7 @@ This repository implements **ONLY Brief #3 — ClearSky Aurora** from the Drop 1
 - **Cloudflare Workers:** Deploy with `pnpm exec cf deploy`. Run `pnpm run types` (`cf workers types`) after any binding change in `cloudflare.config.ts`. `cf` CLI (`1.4.0` on `ws`) is available if Cloudflare resource management is needed.
 - **No paid services beyond Cloudflare Workers Paid and Stripe.**
 - **Public pages:** Show only the brand (**ClearSky Aurora**) and its `support@` contact address (e.g. `support@clearsky-aurora.uk`). Never name Matt or describe how the business is run.
-- **Stripe Test Mode ONLY:** Use `env.STRIPE_TEST_SECRET_KEY` ONLY and reject any non-`sk_test_` key. Never mix Stripe test and live mode. Never use live Stripe keys or custom production domains in staging preview.
+- **Stripe Mode:** Use `env.STRIPE_SECRET_KEY` (`sk_live_...` or `sk_test_...`) first; fall back to `env.STRIPE_TEST_SECRET_KEY` (`sk_test_...` only, rejecting non-test keys) when `STRIPE_SECRET_KEY` is unset/blank. Never mix Stripe test and live mode, and keep checkout, webhooks, entitlements, and scheduled dispatch on the same resolved mode.
 - **Honest copy:** Plain sentences. No hype, no invented numbers, claims, or testimonials. Label any fallback/demo telemetry clearly when upstream feeds are unavailable.
 
 ## Target & Acceptance Contract

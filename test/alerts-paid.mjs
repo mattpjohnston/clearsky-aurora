@@ -506,4 +506,76 @@ await test("Paid Web Push alerts UI enforces honest CTAs, delivery address, 48px
     true,
   );
   await reportPage.close();
+
+  // Stale setup 409 handling: VAPID key rotation refreshes & retries checkout; mode switch stops & updates CTA honestly.
+  {
+    const rotatedKeys = await makeBrowserKeys();
+    const staleContext = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const stalePage = await staleContext.newPage();
+    const stalePageErrors = [];
+    stalePage.on("pageerror", (err) => stalePageErrors.push(err.message));
+    await installPushMock(stalePage, {
+      p256dh: keys.p256dh,
+      auth: keys.auth,
+      endpoint: "https://fcm.googleapis.com/fcm/send/stale-409-3e1a",
+    });
+
+    let staleConfig = { mode: "test", ready: true, vapidPublicKey: keys.vapidPub };
+    const staleCheckoutCalls = [];
+    let staleCheckoutHandler = async (route) => route.fulfill({ status: 409, json: { code: "setup_stale" } });
+    await stalePage.route("**/api/grid", (route) => route.fulfill({ json: liveGrid }));
+    await stalePage.route("**/api/bz", (route) => route.fulfill({ json: {} }));
+    await stalePage.route("**/api/alerts/config", (route) => route.fulfill({ json: staleConfig }));
+    await stalePage.route("**/api/alerts/register-push", async (route) => {
+      await route.fulfill({ json: { setupId: crypto.randomUUID(), maskedEndpoint: "fcm.googleapis.com (…3e1a)" } });
+    });
+    await stalePage.route("**/api/checkout", async (route) => {
+      staleCheckoutCalls.push(route.request().postDataJSON());
+      await staleCheckoutHandler(route);
+    });
+    await stalePage.route("https://checkout.stripe.com/**", (route) =>
+      route.fulfill({ status: 200, contentType: "text/html", body: "<!doctype html><h1>Stripe Rotated Checkout</h1>" }),
+    );
+
+    await stalePage.goto(origin);
+    await stalePage.locator("#markers button").first().waitFor();
+    await stalePage.getByRole("button", { name: "Alerts", exact: true }).click();
+    await stalePage.locator("#pay").getByText("Continue to test checkout (£9, no charge)", { exact: true }).waitFor();
+    await stalePage.getByRole("button", { name: "Enable browser alerts", exact: true }).click();
+    await stalePage
+      .locator("#deliveryStatus")
+      .getByText(/registered for alerts/i)
+      .waitFor();
+
+    // Case A: Billing mode switched test -> live on 409 => must NOT silently proceed to live charge; updates CTA & clears setup.
+    staleConfig = { mode: "live", ready: true, vapidPublicKey: keys.vapidPub };
+    await stalePage.locator("#pay").click();
+    await stalePage.locator("#pay").getByText("Pay £9 for winter alerts", { exact: true }).waitFor();
+    assert.equal(await stalePage.locator("#planNote").isHidden(), true);
+    assert.equal(await stalePage.locator("#deliveryAddress").inputValue(), "");
+    assert.equal(staleCheckoutCalls.length, 1, "mode change on 409 must NOT auto-retry live checkout");
+    assert.ok(await stalePage.locator("#enablePush").evaluate((el) => el === document.activeElement));
+
+    // Case B: VAPID key rotated in same mode (live -> live) on 409 => refreshes config, re-subscribes, and retries checkout!
+    await stalePage.getByRole("button", { name: "Enable browser alerts", exact: true }).click();
+    await stalePage
+      .locator("#deliveryStatus")
+      .getByText(/registered for alerts/i)
+      .waitFor();
+    const subsBeforeRotation = await stalePage.evaluate(() => window.__subscribeCount);
+    let rotationCalls = 0;
+    staleConfig = { mode: "live", ready: true, vapidPublicKey: rotatedKeys.vapidPub };
+    staleCheckoutHandler = async (route) => {
+      rotationCalls++;
+      if (rotationCalls === 1) return route.fulfill({ status: 409, json: { code: "setup_stale" } });
+      return route.fulfill({ json: { url: "https://checkout.stripe.com/c/pay/cs_live_rotated" } });
+    };
+    await stalePage.locator("#pay").click();
+    await stalePage.getByRole("heading", { name: "Stripe Rotated Checkout", exact: true }).waitFor();
+    assert.equal(rotationCalls, 2);
+    assert.notEqual(staleCheckoutCalls.at(-1).setupId, staleCheckoutCalls.at(-2).setupId);
+    assert.ok(subsBeforeRotation >= 1);
+    assert.deepEqual(stalePageErrors, []);
+    await staleContext.close();
+  }
 });
