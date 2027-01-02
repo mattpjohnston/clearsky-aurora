@@ -137,8 +137,23 @@ body.report {
   display: flex;
   align-items: center;
 }
+.report header a:last-child {
+  justify-content: end;
+}
 .report .places a {
   border-bottom: var(--hair) solid var(--line);
+}
+.report main > section p:has(> a) {
+  margin-top: 0;
+  padding-bottom: var(--md);
+  border-bottom: var(--hair) solid var(--line);
+}
+.report main > section p:has(> a) > a {
+  display: flex;
+  align-items: end;
+  padding-bottom: var(--sm);
+  min-width: var(--target);
+  min-height: var(--target);
 }
 @media (width >= 840px) {
   .report main {

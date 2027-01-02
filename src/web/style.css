@@ -146,6 +146,7 @@ button {
   align-items: center;
   justify-content: center;
   gap: var(--sm);
+  min-width: var(--target);
   min-height: var(--target);
   padding: 0 var(--lg);
   border: var(--hair) solid var(--line);
@@ -284,6 +285,7 @@ main {
   paint-order: stroke fill;
 }
 #markers button {
+  justify-content: flex-start;
   gap: var(--xs);
   padding: 0;
   border: 0;
@@ -476,6 +478,7 @@ dialog {
   color: var(--primary);
   cursor: pointer;
   min-width: var(--target);
+  min-height: var(--target);
   line-height: var(--target);
 }
 #updates:has(#directory[open], #retryGrid:not([hidden])) {
@@ -1244,6 +1247,8 @@ input[type="checkbox"] {
 
   #target {
     margin-inline-start: auto;
+    justify-content: end;
+    text-align: end;
   }
 }
 
