@@ -1,8 +1,8 @@
 import relief from "./web/relief.jpg?inline";
 import { dispatchAlerts, registerPush, sendTestAlert, updatePushSubscription } from "./alerts";
 import { entitlement, webhook } from "./entitlements";
-import { alertsConfig, checkout, stripeMode } from "./checkout";
-import { resolveVapidConfig } from "./push";
+import { alertsConfig, checkout, readiness } from "./checkout";
+import { DEFAULT_VAPID_SUBJECT } from "./push";
 import preview from "./web/og.png?inline";
 import { faviconIco } from "./favicon";
 import faviconSvg from "./web/favicon.svg?raw";
@@ -61,10 +61,13 @@ export default {
     if (!env.SKY) return;
     const snapshot = await archive(env.SKY);
     if (!snapshot || snapshot.mode !== "live") return;
-    const vapid = await resolveVapidConfig(env);
-    if (!vapid) return;
-    const mode = stripeMode(env.STRIPE_SECRET_KEY || env.STRIPE_TEST_SECRET_KEY);
-    await dispatchAlerts(env.SKY, snapshot, vapid, { now: Date.now(), mode });
+    const state = await readiness(env, env.VAPID_SUBJECT ?? DEFAULT_VAPID_SUBJECT);
+    if (!state.ready || !state.mode || !state.vapid) {
+      console.warn(JSON.stringify({ event: "alerts.dispatch.skipped", reason: "delivery_not_ready" }));
+      return;
+    }
+    const summary = await dispatchAlerts(env.SKY, snapshot, state.vapid, { now: Date.now(), mode: state.mode });
+    console.log(JSON.stringify({ event: "alerts.dispatch.complete", mode: state.mode, ...summary }));
   },
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -85,14 +88,11 @@ export default {
       if (request.method !== "POST") return new Response(null, { status: 405, headers: { Allow: "POST" } });
       return checkout(request, env);
     }
-    const stripeKey = env.STRIPE_SECRET_KEY || env.STRIPE_TEST_SECRET_KEY;
-    if (path === "/api/stripe/webhook" && request.method === "POST")
-      return webhook(request, env.SKY, env.STRIPE_WEBHOOK_SECRET, stripeMode(stripeKey));
-    if (path === "/api/entitlement" && request.method === "GET")
-      return entitlement(url.searchParams, env.SKY, stripeMode(stripeKey));
+    if (path === "/api/stripe/webhook" && request.method === "POST") return webhook(request, env);
+    if (path === "/api/entitlement" && request.method === "GET") return entitlement(url.searchParams, env, request.url);
     const head = request.method === "HEAD";
     if (!head && request.method !== "GET") return new Response(null, { status: 405 });
-    if (path === "/api/alerts/config") return alertsConfig(env, head);
+    if (path === "/api/alerts/config") return alertsConfig(env, head, request.url);
     if (path === "/sw.js") {
       return new Response(head ? null : serviceWorker, {
         headers: {

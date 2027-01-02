@@ -771,6 +771,31 @@ function setDeliveryStatus(text, tone = "warning") {
 function setFieldInvalid(id, invalid) {
   el(id).setAttribute("aria-invalid", invalid ? "true" : "false");
 }
+function sameKeyBytes(existingKey, expectedBytes) {
+  if (!existingKey) return false;
+  const bytes = ArrayBuffer.isView(existingKey)
+    ? new Uint8Array(existingKey.buffer, existingKey.byteOffset, existingKey.byteLength)
+    : existingKey instanceof ArrayBuffer
+      ? new Uint8Array(existingKey)
+      : null;
+  if (!bytes || bytes.byteLength !== expectedBytes.byteLength) return false;
+  for (let i = 0; i < bytes.byteLength; i++) if (bytes[i] !== expectedBytes[i]) return false;
+  return true;
+}
+function setPaymentControlsDisabled(disabled) {
+  el("pay").disabled = disabled;
+  el("enablePush").disabled = disabled;
+  el("plan").disabled = disabled;
+  el("min").disabled = disabled;
+  el("max").disabled = disabled;
+  for (const box of el("pins").querySelectorAll('input[name="pin"]')) box.disabled = disabled;
+}
+function clearActiveSetup(reason = "") {
+  activeSetup = null;
+  el("deliveryAddress").value = "";
+  setFieldInvalid("deliveryAddress", Boolean(reason));
+  if (reason) setDeliveryStatus(reason);
+}
 function readAlertSettings() {
   const checked = [...el("pins").querySelectorAll('input[name="pin"]:checked')];
   if (!checked.length)
@@ -786,16 +811,18 @@ function readAlertSettings() {
       };
     }
   }
-  const aurora = Number(el("min").value);
+  const minInput = el("min");
+  const aurora = minInput.value.trim() === "" ? NaN : minInput.valueAsNumber;
   if (!Number.isFinite(aurora) || aurora < 1 || aurora > 100) {
     setFieldInvalid("min", true);
-    return { ok: false, error: "Enter a minimum aurora probability between 1% and 100%.", focusEl: el("min") };
+    return { ok: false, error: "Enter a minimum aurora probability between 1% and 100%.", focusEl: minInput };
   }
   setFieldInvalid("min", false);
-  const cloud = Number(el("max").value);
+  const maxInput = el("max");
+  const cloud = maxInput.value.trim() === "" ? NaN : maxInput.valueAsNumber;
   if (!Number.isFinite(cloud) || cloud < 0 || cloud > 25) {
     setFieldInvalid("max", true);
-    return { ok: false, error: "Enter a maximum cloud opacity between 0% and 25%.", focusEl: el("max") };
+    return { ok: false, error: "Enter a maximum cloud opacity between 0% and 25%.", focusEl: maxInput };
   }
   setFieldInvalid("max", false);
   return { ok: true, pins, aurora, cloud, signature: JSON.stringify([pins, aurora, cloud]) };
@@ -815,14 +842,17 @@ function updatePlanCopy() {
   const monthly = select.value === "monthly_alerts";
   if (!alertsConfig) {
     set("pay", "Checking alert delivery…");
-    el("pay").disabled = true;
-    el("enablePush").disabled = true;
+    setPaymentControlsDisabled(true);
     return;
   }
   if (!ready) {
     set("pay", "Alerts checkout unavailable");
     el("pay").disabled = true;
     el("enablePush").disabled = true;
+    el("plan").disabled = false;
+    el("min").disabled = false;
+    el("max").disabled = false;
+    for (const box of el("pins").querySelectorAll('input[name="pin"]')) box.disabled = false;
     return;
   }
   set(
@@ -835,8 +865,7 @@ function updatePlanCopy() {
         ? "Pay £5/month for alerts"
         : "Pay £9 for winter alerts",
   );
-  el("pay").disabled = false;
-  el("enablePush").disabled = false;
+  setPaymentControlsDisabled(false);
 }
 async function loadAlertsConfig() {
   try {
@@ -850,6 +879,19 @@ async function loadAlertsConfig() {
     };
   } catch {
     return { mode: "unavailable", ready: false, vapidPublicKey: null };
+  }
+}
+async function waitForReadyServiceWorker(timeoutMs = 10000) {
+  let timer;
+  try {
+    return await Promise.race([
+      navigator.serviceWorker.ready,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Service worker ready timeout")), timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 async function subscribeBrowserPush(vapidPublicKey, { forceRefresh = false } = {}) {
@@ -868,17 +910,18 @@ async function subscribeBrowserPush(vapidPublicKey, { forceRefresh = false } = {
     };
   }
   try {
-    const registration = await navigator.serviceWorker.register("/sw.js");
-    const sw = registration.pushManager ? registration : await navigator.serviceWorker.ready;
+    const expectedKey = decodeVapidKey(vapidPublicKey);
+    await navigator.serviceWorker.register("/sw.js");
+    const sw = await waitForReadyServiceWorker();
     let sub = await sw.pushManager.getSubscription();
-    if (sub && forceRefresh) {
+    if (sub && (forceRefresh || !sameKeyBytes(sub.options?.applicationServerKey, expectedKey))) {
       await sub.unsubscribe().catch(() => {});
       sub = null;
     }
     if (!sub) {
       sub = await sw.pushManager.subscribe({
         userVisibleOnly: true,
-        applicationServerKey: decodeVapidKey(vapidPublicKey),
+        applicationServerKey: expectedKey,
       });
     }
     const json = typeof sub.toJSON === "function" ? sub.toJSON() : null;
@@ -893,6 +936,43 @@ async function subscribeBrowserPush(vapidPublicKey, { forceRefresh = false } = {
     };
   } catch {
     return { ok: false, error: "Could not register this browser for push alerts. Try again." };
+  }
+}
+async function validateLivePushSetup(vapidPublicKey) {
+  if (!activeSetup?.setupId || !el("deliveryAddress").value.trim()) {
+    return { ok: false, error: "Click Enable browser alerts to register this browser before checkout." };
+  }
+  if (!("Notification" in window) || Notification.permission !== "granted") {
+    const error = "Notifications are blocked in this browser. Allow notifications for this site and re-enable alerts.";
+    clearActiveSetup(error);
+    return { ok: false, error };
+  }
+  if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
+    const error = "This browser does not support web push notifications.";
+    clearActiveSetup(error);
+    return { ok: false, error };
+  }
+  try {
+    const expectedKey = decodeVapidKey(vapidPublicKey);
+    const sw = await waitForReadyServiceWorker(5000);
+    const sub = await sw.pushManager.getSubscription();
+    const json = typeof sub?.toJSON === "function" ? sub.toJSON() : null;
+    const matchesCurrent =
+      Boolean(sub) &&
+      sameKeyBytes(sub.options?.applicationServerKey, expectedKey) &&
+      json?.endpoint === activeSetup.subscription.endpoint &&
+      json?.keys?.p256dh === activeSetup.subscription.keys.p256dh &&
+      json?.keys?.auth === activeSetup.subscription.keys.auth;
+    if (!matchesCurrent) {
+      const error = "Your browser push subscription changed. Click Enable browser alerts again before checkout.";
+      clearActiveSetup(error);
+      return { ok: false, error };
+    }
+    return { ok: true };
+  } catch {
+    const error = "Could not verify your browser push subscription. Click Enable browser alerts again.";
+    clearActiveSetup(error);
+    return { ok: false, error };
   }
 }
 async function registerAlertSetup(subscription, settings) {
@@ -949,11 +1029,18 @@ el("alerts").onclick = async () => {
   open("Clear-sky alerts", "payment");
   const config = await loadAlertsConfig();
   if (reqId !== alertsRequest || !modal.open || el("payment").hidden) return;
+  if (!config.ready) {
+    alertsConfig = config;
+    updatePlanCopy();
+    setModalMessage("Browser alert delivery is unavailable right now. Checkout is disabled.");
+    return;
+  }
+  if (activeSetup && config.vapidPublicKey) {
+    await validateLivePushSetup(config.vapidPublicKey);
+    if (reqId !== alertsRequest || !modal.open || el("payment").hidden) return;
+  }
   alertsConfig = config;
   updatePlanCopy();
-  if (!config.ready) {
-    setModalMessage("Browser alert delivery is unavailable right now. Checkout is disabled.");
-  }
 };
 el("enablePush").onclick = async () => {
   if (!alertsConfig?.ready || !alertsConfig.vapidPublicKey) {
@@ -970,21 +1057,19 @@ el("enablePush").onclick = async () => {
   setModalMessage("");
   setFieldInvalid("deliveryAddress", false);
   setDeliveryStatus("Requesting browser notification permission…", "pending");
-  el("enablePush").disabled = true;
+  setPaymentControlsDisabled(true);
   try {
     const subResult = await subscribeBrowserPush(alertsConfig.vapidPublicKey);
     if (reqId !== alertsRequest || !modal.open || el("payment").hidden) return;
     if (!subResult.ok) {
-      setFieldInvalid("deliveryAddress", true);
-      setDeliveryStatus(subResult.error);
+      clearActiveSetup(subResult.error);
       return;
     }
     setDeliveryStatus("Registering this browser for alerts…", "pending");
     const reg = await registerAlertSetup(subResult.subscription, settings);
     if (reqId !== alertsRequest || !modal.open || el("payment").hidden) return;
     if (!reg.ok) {
-      setFieldInvalid("deliveryAddress", true);
-      setDeliveryStatus(reg.error);
+      clearActiveSetup(reg.error);
       return;
     }
     activeSetup = {
@@ -998,18 +1083,18 @@ el("enablePush").onclick = async () => {
     setDeliveryStatus("This browser is registered for alerts.", "confirmed");
   } catch {
     if (reqId !== alertsRequest || !modal.open || el("payment").hidden) return;
-    setFieldInvalid("deliveryAddress", true);
-    setDeliveryStatus("Could not register this browser. Try again.");
+    clearActiveSetup("Could not register this browser. Try again.");
   } finally {
-    if (reqId === alertsRequest && alertsConfig?.ready) el("enablePush").disabled = false;
+    if (reqId === alertsRequest && alertsConfig?.ready) updatePlanCopy();
   }
 };
 el("payment").onsubmit = async (e) => {
   e.preventDefault();
-  if (!alertsConfig?.ready) {
+  if (!alertsConfig?.ready || !alertsConfig.vapidPublicKey) {
     setModalMessage("Browser alert delivery is unavailable right now. Checkout is disabled.");
     return;
   }
+  const selectedPlan = el("plan").value;
   const settings = readAlertSettings();
   if (!settings.ok) {
     setModalMessage(settings.error);
@@ -1024,9 +1109,16 @@ el("payment").onsubmit = async (e) => {
   }
   const reqId = ++alertsRequest;
   setModalMessage("Opening checkout…", "pending");
-  el("pay").disabled = true;
-  el("enablePush").disabled = true;
+  setPaymentControlsDisabled(true);
+  let focusTarget = null;
   try {
+    const liveCheck = await validateLivePushSetup(alertsConfig.vapidPublicKey);
+    if (reqId !== alertsRequest || !modal.open || el("payment").hidden) return;
+    if (!liveCheck.ok) {
+      setModalMessage("");
+      focusTarget = el("enablePush");
+      return;
+    }
     let setupId = activeSetup.setupId;
     if (activeSetup.signature !== settings.signature) {
       const refreshed = await registerAlertSetup(activeSetup.subscription, settings);
@@ -1047,7 +1139,7 @@ el("payment").onsubmit = async (e) => {
     const res = await fetch("/api/checkout", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ plan: el("plan").value, setupId }),
+      body: JSON.stringify({ plan: selectedPlan, setupId }),
       signal: AbortSignal.timeout(8000),
     });
     const result = await res.json().catch(() => null);
@@ -1058,10 +1150,8 @@ el("payment").onsubmit = async (e) => {
     if (reqId !== alertsRequest || !modal.open || el("payment").hidden) return;
     setModalMessage("Could not reach checkout. Try again.");
   } finally {
-    if (reqId === alertsRequest && alertsConfig?.ready) {
-      el("pay").disabled = false;
-      el("enablePush").disabled = false;
-    }
+    if (reqId === alertsRequest && alertsConfig?.ready) updatePlanCopy();
+    if (reqId === alertsRequest && modal.open && !el("payment").hidden) focusTarget?.focus();
   }
 };
 el("export").onclick = () => {
@@ -1376,6 +1466,7 @@ function checkoutReturn() {
       history.replaceState(null, "", "/");
       el("magic").removeAttribute("href");
       el("accessUrl").value = "";
+      el("accessModeNote").hidden = true;
       el("accessDelivery").hidden = true;
       el("reconnectPush").hidden = true;
       el("confirmed").hidden = true;
@@ -1472,6 +1563,7 @@ function checkoutReturn() {
       const url = new URL("/checkout/success", location.origin);
       url.searchParams.set("token", result.token);
       set("title", "Access confirmed");
+      el("accessModeNote").hidden = result.mode !== "test";
       set(
         "planStatus",
         result.plan === "season_pass"

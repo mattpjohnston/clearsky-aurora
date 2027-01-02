@@ -255,7 +255,7 @@ await test("scheduled ingestion archives quarter-hour snapshots, retains hourly 
   await run();
   assert.deepEqual(await history(), frames, "a feed outage must leave a gap");
 });
-import { createHmac } from "node:crypto";
+import { createECDH, createHmac } from "node:crypto";
 
 async function makeVapidFixture() {
   const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
@@ -458,6 +458,41 @@ await test("RFC 8291 aes128gcm encryption roundtrip, RFC 8292 VAPID ES256 JWT ve
     "mismatched VAPID public/private keypair must be rejected",
   );
 
+  // Raw 32-byte P-256 private scalar starting with 0x7b ('{') must NOT be misclassified as JWK JSON.
+  const scalar0x7b = new Uint8Array(32);
+  scalar0x7b[0] = 0x7b;
+  for (let i = 1; i < 32; i++) scalar0x7b[i] = i + 1;
+  const ecdh0x7b = createECDH("prime256v1");
+  ecdh0x7b.setPrivateKey(scalar0x7b);
+  const pub0x7bBytes = new Uint8Array(ecdh0x7b.getPublicKey());
+  assert.equal(pub0x7bBytes.byteLength, 65);
+  assert.equal(pub0x7bBytes[0], 0x04);
+  const resolved0x7b = await resolveVapidConfig({
+    VAPID_PUBLIC_KEY: encodeBase64Url(pub0x7bBytes),
+    VAPID_PRIVATE_KEY: encodeBase64Url(scalar0x7b),
+  });
+  assert.ok(resolved0x7b, "32-byte raw VAPID scalar starting with 0x7b must resolve cleanly");
+  const verify0x7bKey = await crypto.subtle.importKey(
+    "raw",
+    pub0x7bBytes,
+    { name: "ECDSA", namedCurve: "P-256" },
+    false,
+    ["verify"],
+  );
+  const jwt0x7b = await createVapidJwt(
+    "https://fcm.googleapis.com",
+    DEFAULT_VAPID_SUBJECT,
+    resolved0x7b.signingKey,
+    start,
+  );
+  await verifyVapidAuthorization(
+    `vapid t=${jwt0x7b}, k=${encodeBase64Url(pub0x7bBytes)}`,
+    "https://fcm.googleapis.com",
+    DEFAULT_VAPID_SUBJECT,
+    { publicKey: encodeBase64Url(pub0x7bBytes), pair: { publicKey: verify0x7bKey } },
+    start,
+  );
+
   // Direct RFC 8291 roundtrip
   const payload = {
     title: "Clear-sky aurora alert: Cairngorms",
@@ -619,7 +654,7 @@ await test("honest readiness gate, SSRF, out-of-grid pins, legacy channels, same
   assert.deepEqual(cfg, { mode: "test", ready: true, vapidPublicKey: env.VAPID_PUBLIC_KEY });
   assert.ok(!JSON.stringify(cfg).includes(env.VAPID_PRIVATE_KEY));
 
-  // Missing ANY required piece refuses checkout with 503 even in test mode!
+  // Missing ANY required piece refuses checkout with 503 in BOTH test mode AND live mode!
   for (const omit of [
     "VAPID_PUBLIC_KEY",
     "VAPID_PRIVATE_KEY",
@@ -635,9 +670,42 @@ await test("honest readiness gate, SSRF, out-of-grid pins, legacy channels, same
     assert.equal(
       (await post({ plan: "season_pass", setupId }, broken)).status,
       503,
-      "checkout must return 503 when missing " + omit,
+      "test checkout must return 503 when missing " + omit,
     );
   }
+  const liveEnv = { ...env, STRIPE_SECRET_KEY: "sk_live_" + crypto.randomUUID() };
+  delete liveEnv.STRIPE_TEST_SECRET_KEY;
+  assert.equal((await (await get("/api/alerts/config", liveEnv)).json()).mode, "live");
+  for (const omit of ["VAPID_PUBLIC_KEY", "VAPID_PRIVATE_KEY", "SKY", "STRIPE_WEBHOOK_SECRET"]) {
+    const brokenLive = { ...liveEnv };
+    delete brokenLive[omit];
+    assert.equal((await (await get("/api/alerts/config", brokenLive)).json()).ready, false);
+    assert.equal(
+      (await post({ plan: "season_pass", setupId }, brokenLive)).status,
+      503,
+      "live checkout must return 503 when missing " + omit,
+    );
+  }
+  // Preview (*.workers.dev) rejects live keys; STRIPE_TEST_SECRET_KEY takes precedence over STRIPE_SECRET_KEY and rejects non-test keys.
+  const previewConfig = await worker.fetch(
+    new Request("https://clearsky-aurora.matthewjohnston89.workers.dev/api/alerts/config"),
+    liveEnv,
+  );
+  assert.deepEqual(await previewConfig.json(), { mode: "unavailable", ready: false, vapidPublicKey: null });
+  const previewCheckout = await worker.fetch(
+    new Request("https://clearsky-aurora.matthewjohnston89.workers.dev/api/checkout", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ plan: "season_pass", setupId }),
+    }),
+    liveEnv,
+  );
+  assert.equal(previewCheckout.status, 503);
+  const bothKeysEnv = { ...env, STRIPE_SECRET_KEY: "sk_live_" + crypto.randomUUID() };
+  assert.equal((await (await get("/api/alerts/config", bothKeysEnv)).json()).mode, "test");
+  const badTestKeyEnv = { ...env, STRIPE_TEST_SECRET_KEY: "sk_live_" + crypto.randomUUID() };
+  assert.equal((await (await get("/api/alerts/config", badTestKeyEnv)).json()).ready, false);
+  assert.equal((await post({ plan: "season_pass", setupId }, badTestKeyEnv)).status, 503);
 
   // Rejects legacy channels, bad plans, bad setupId, out-of-grid pins, and SSRF push origins.
   for (const badCheckout of [
@@ -751,6 +819,12 @@ await test("honest readiness gate, SSRF, out-of-grid pins, legacy channels, same
   );
   assert.equal(throttled.status, 429);
   assert.equal(throttled.headers.get("retry-after"), "60");
+  assert.equal((await post({ token: crypto.randomUUID() }, limitedEnv, "/api/alerts/test")).status, 429);
+  assert.equal(
+    (await post({ token: crypto.randomUUID(), subscription: sub.subscription }, limitedEnv, "/api/alerts/update-push"))
+      .status,
+    429,
+  );
 
   // Undefined Stripe mode rejects webhook (400) and entitlement lookup (503).
   const noStripeEnv = { ...env };
@@ -853,6 +927,7 @@ await test("paid unlock in Stripe test mode, opaque checkout metadata, real test
   );
   const access = await lookup("session_id=" + seasonSession.id);
   assert.equal(access.active, true);
+  assert.equal(access.mode, "test");
   assert.equal(access.plan, "season_pass");
   assert.equal(access.channel, "Push");
   assert.equal(access.maskedEndpoint, "fcm.googleapis.com (…9a2f)");
@@ -1002,11 +1077,63 @@ await test("paid unlock in Stripe test mode, opaque checkout metadata, real test
   });
   assert.equal((await lookup("session_id=cs_test_early_refund")).status, "revoked");
 
+  // Negative webhook payloads grant nothing (unpaid, wrong amount, wrong currency, wrong mode, wrong plan).
+  const storeKeysBeforeNegative = store.size;
+  for (const override of [
+    { id: "cs_test_neg_1", payment_status: "unpaid" },
+    { id: "cs_test_neg_2", amount_total: 1 },
+    { id: "cs_test_neg_3", currency: "usd" },
+    { id: "cs_test_neg_4", mode: "subscription" },
+    { id: "cs_test_neg_5", metadata: { plan: "other", setup_id: setupId } },
+  ]) {
+    assert.equal((await send("checkout.session.completed", { ...seasonSession, ...override })).status, 200);
+  }
+  assert.equal(store.size, storeKeysBeforeNegative);
+
+  // Paid webhook referencing a missing setup returns retryable 503 instead of silently dropping access.
+  assert.equal(
+    (
+      await send("checkout.session.completed", {
+        ...seasonSession,
+        id: "cs_test_missing_setup",
+        metadata: { plan: "season_pass", setup_id: crypto.randomUUID() },
+      })
+    ).status,
+    503,
+  );
+
   // Mode mismatch rejects lookup & unsigned/stale webhooks grant nothing.
   for (const options of [{ missing: true }, { bad: true }, { age: 301 }, { age: -301 }, { livemode: true }])
     assert.equal((await send("checkout.session.completed", seasonSession, options)).status, 400);
 
+  // Winter season pass checkout caps expires_at at season end, closes within 30m, and handles late completion safely.
+  const passEndSec = Math.floor(Date.parse("2027-04-30T23:59:59Z") / 1000);
+  now = (passEndSec - 3600) * 1000;
+  stripeResponses.push(Response.json({ url: "https://checkout.stripe.com/capped", livemode: false }));
+  assert.equal((await post({ plan: "season_pass", setupId }, env)).status, 200);
+  assert.equal(stripeCalls.at(-1).options.body.get("expires_at"), String(passEndSec));
+  now = (passEndSec - 1799) * 1000;
+  assert.equal((await post({ plan: "season_pass", setupId }, env)).status, 400);
+  // Late-completed season pass webhook records expired entitlement without creating alerts/active.
+  now = Date.parse("2027-05-01T00:00:05Z");
+  const lateSession = {
+    id: "cs_test_late_season",
+    metadata: { plan: "season_pass", setup_id: setupId },
+    currency: "gbp",
+    amount_total: 900,
+    mode: "payment",
+    payment_status: "paid",
+  };
+  assert.equal((await send("checkout.session.async_payment_succeeded", lateSession)).status, 200);
+  const lateAccess = await lookup("session_id=" + lateSession.id);
+  assert.equal(lateAccess.status, "expired");
+  assert.equal(lateAccess.active, false);
+  assert.equal(lateAccess.mode, "test");
+  const lateSessionRecord = JSON.parse(store.get("entitlements/session-" + lateSession.id + ".json").value);
+  assert.equal(store.has("alerts/active/" + lateSessionRecord.token + ".json"), false);
+
   // Season pass expiry boundary (2027-04-30T23:59:59Z + 1s) & subscription.updated unpaid status
+  now = start;
   const expSession = {
     id: "cs_test_expiry_1",
     metadata: { plan: "season_pass", setup_id: setupId },
@@ -1038,6 +1165,176 @@ await test("paid unlock in Stripe test mode, opaque checkout metadata, real test
   );
   assert.equal((await lookup("token=" + unpaidAccess.token)).status, "revoked");
   assert.equal(store.has("alerts/active/" + unpaidAccess.token + ".json"), false);
+});
+
+await test("monthly subscription full refunds (first payment, renewal, Stripe API fallback, early refund & replay) revoke access", async (t) => {
+  const now = start;
+  t.mock.method(Date, "now", () => now);
+  const { store, send, lookup, register } = await payments();
+  const sub = await makePushSubscriber("https://fcm.googleapis.com/fcm/send/monthly-ref-5a5a");
+  const { setupId } = await register(sub, { pins: ["57.07,-3.66"], aurora: 30, cloud: 25 });
+
+  // 1) First-payment refund linked via invoice.paid (Checkout session has payment_intent: null).
+  const firstMonthly = {
+    id: "cs_test_m_first",
+    metadata: { plan: "monthly_alerts", setup_id: setupId },
+    currency: "gbp",
+    amount_total: 500,
+    mode: "subscription",
+    payment_status: "paid",
+    payment_intent: null,
+    subscription: "sub_test_m_first",
+    invoice: "in_test_m_first",
+  };
+  assert.equal((await send("checkout.session.completed", firstMonthly)).status, 200);
+  const firstAccess = await lookup("session_id=" + firstMonthly.id);
+  assert.equal(firstAccess.active, true);
+  assert.equal(
+    (
+      await send("invoice.paid", {
+        id: "in_test_m_first",
+        parent: { subscription_details: { subscription: "sub_test_m_first" } },
+        payments: { data: [{ payment: { payment_intent: "pi_test_m_first", charge: "ch_test_m_first" } }] },
+      })
+    ).status,
+    200,
+  );
+  assert.equal(
+    (
+      await send("charge.refunded", {
+        id: "ch_test_m_first",
+        payment_intent: "pi_test_m_first",
+        amount: 500,
+        amount_refunded: 500,
+        refunded: true,
+      })
+    ).status,
+    200,
+  );
+  assert.equal((await lookup("token=" + firstAccess.token)).status, "revoked");
+  assert.equal(store.has("alerts/active/" + firstAccess.token + ".json"), false);
+  // Replaying checkout.session.completed or invoice.paid must NOT resurrect access.
+  assert.equal((await send("checkout.session.completed", firstMonthly)).status, 200);
+  assert.equal((await lookup("token=" + firstAccess.token)).status, "revoked");
+  assert.equal(store.has("alerts/active/" + firstAccess.token + ".json"), false);
+
+  // 2) Renewal payment refund linked via invoice.payment_succeeded.
+  const renewMonthly = {
+    ...firstMonthly,
+    id: "cs_test_m_renew",
+    subscription: "sub_test_m_renew",
+    invoice: "in_test_m_init",
+  };
+  assert.equal((await send("checkout.session.completed", renewMonthly)).status, 200);
+  const renewAccess = await lookup("session_id=" + renewMonthly.id);
+  assert.equal(
+    (
+      await send("invoice.payment_succeeded", {
+        id: "in_test_m_renewal_2",
+        subscription: "sub_test_m_renew",
+        payment_intent: "pi_test_m_renewal_2",
+        charge: "ch_test_m_renewal_2",
+      })
+    ).status,
+    200,
+  );
+  assert.equal(
+    (
+      await send("charge.refunded", {
+        id: "ch_test_m_renewal_2",
+        payment_intent: "pi_test_m_renewal_2",
+        refunded: true,
+      })
+    ).status,
+    200,
+  );
+  assert.equal((await lookup("token=" + renewAccess.token)).status, "revoked");
+  assert.equal(store.has("alerts/active/" + renewAccess.token + ".json"), false);
+
+  // 3) Missed invoice webhook: charge.refunded resolves subscription via Stripe API (and returns 503 on transient failure).
+  const apiMonthly = {
+    ...firstMonthly,
+    id: "cs_test_m_api",
+    subscription: "sub_test_m_api",
+    invoice: null,
+  };
+  assert.equal((await send("checkout.session.completed", apiMonthly)).status, 200);
+  const apiAccess = await lookup("session_id=" + apiMonthly.id);
+  let stripeLookupDown = true;
+  t.mock.method(globalThis, "fetch", async (url) => {
+    const href = String(url);
+    if (stripeLookupDown) return new Response("upstream error", { status: 503 });
+    if (href.includes("/v1/invoice_payments")) {
+      return Response.json({ data: [{ invoice: "in_test_m_api_lookup" }] });
+    }
+    if (href.includes("/v1/invoices/in_test_m_api_lookup")) {
+      return Response.json({
+        id: "in_test_m_api_lookup",
+        parent: { subscription_details: { subscription: "sub_test_m_api" } },
+      });
+    }
+    return new Response(null, { status: 404 });
+  });
+  assert.equal(
+    (
+      await send("charge.refunded", {
+        id: "ch_test_m_api",
+        payment_intent: "pi_test_m_api",
+        refunded: true,
+      })
+    ).status,
+    503,
+    "transient Stripe invoice lookup failure must return 503 for retry",
+  );
+  assert.equal((await lookup("token=" + apiAccess.token)).active, true);
+  stripeLookupDown = false;
+  assert.equal(
+    (
+      await send("charge.refunded", {
+        id: "ch_test_m_api",
+        payment_intent: "pi_test_m_api",
+        refunded: true,
+      })
+    ).status,
+    200,
+  );
+  assert.equal((await lookup("token=" + apiAccess.token)).status, "revoked");
+  assert.equal(store.has("alerts/active/" + apiAccess.token + ".json"), false);
+
+  // 4) Early refund arriving before invoice.paid & checkout.session.completed reconciles cleanly.
+  assert.equal(
+    (
+      await send("charge.refunded", {
+        id: "ch_test_m_early",
+        payment_intent: "pi_test_m_early",
+        refunded: true,
+      })
+    ).status,
+    200,
+  );
+  assert.equal(
+    (
+      await send("invoice.paid", {
+        id: "in_test_m_early",
+        subscription: "sub_test_m_early",
+        payment_intent: "pi_test_m_early",
+        charge: "ch_test_m_early",
+      })
+    ).status,
+    200,
+  );
+  assert.equal(
+    (
+      await send("checkout.session.completed", {
+        ...firstMonthly,
+        id: "cs_test_m_early",
+        subscription: "sub_test_m_early",
+        invoice: "in_test_m_early",
+      })
+    ).status,
+    200,
+  );
+  assert.equal((await lookup("session_id=cs_test_m_early")).status, "revoked");
 });
 
 await test("dispatchAlerts evaluates darkness at dispatch now, enforces 6h cooldown, handles 410/5xx, skips revoked/expired/unpaid, and paginates R2", async (t) => {
@@ -1220,16 +1517,174 @@ await test("dispatchAlerts evaluates darkness at dispatch now, enforces 6h coold
     [subA.subscription.endpoint],
   );
 
-  // Revoke A via refund and verify next tick deletes active alert and sends nothing.
+  // Revoke A via refund and verify at an astronomically dark eligible tick (next night, sun <= -18)
+  // that an active paid control (B) DOES receive a push while revoked A receives none!
   await send("charge.refunded", { id: "ch_rev_a", payment_intent: "pi_test_disp_a", refunded: true });
+  const nextNightDark = darkNow + 24 * 3600000;
+  assert.ok(sun(57.07, -3.66, nextNightDark) <= -18, "revocation verification tick must be astronomically dark");
   delivered.length = 0;
   const afterRevoke = await dispatchAlerts(env.SKY, liveSnapshot, resolvedVapid, {
-    now: sixHoursLater + 7 * 3600000,
+    now: nextNightDark,
     mode: "test",
     fetcher: mockFetcher,
   });
-  assert.equal(afterRevoke.sent, 0);
+  assert.equal(afterRevoke.sent, 1, "active control subscriber B must fire at the dark tick");
+  assert.deepEqual(
+    delivered.map((d) => d.url),
+    [subB.subscription.endpoint],
+  );
   assert.equal(store.has("alerts/active/" + accessA.token + ".json"), false);
+});
+
+await test("dispatchAlerts prevents multi-pin revocation race, overlapping tick double-sends, stale 410s, and swallowed R2 failures", async (t) => {
+  const darkNow = Date.UTC(2026, 11, 28, 22, 15);
+  assert.ok(sun(57.07, -3.66, darkNow) <= -18);
+  assert.ok(sun(60.32, -1.25, darkNow) <= -18);
+  t.mock.method(Date, "now", () => darkNow);
+
+  const liveSnapshot = {
+    start: Date.UTC(2026, 11, 28, 22, 0),
+    mode: "live",
+    observed: new Date(darkNow).toISOString(),
+    kpObserved: darkNow,
+    metUpdated: darkNow,
+    kp: 5,
+    field: Array(81 * 39).fill(55),
+    places: [
+      { name: "Cairngorms", lat: 57.07, lon: -3.66, updated: darkNow, cloud: Array(49).fill(10) },
+      { name: "Shetland", lat: 60.32, lon: -1.25, updated: darkNow, cloud: Array(49).fill(10) },
+    ],
+  };
+
+  // 1) Multi-pin revocation race: revocation during pin 1 halts pin 2.
+  {
+    const { env, send, register } = await payments();
+    const resolvedVapid = await resolveVapidConfig(env);
+    const sub = await makePushSubscriber("https://fcm.googleapis.com/fcm/send/multipin-1234");
+    const { setupId } = await register(sub, { pins: ["57.07,-3.66", "60.32,-1.25"], aurora: 30, cloud: 25 });
+    await send("checkout.session.completed", {
+      id: "cs_test_multipin",
+      metadata: { plan: "monthly_alerts", setup_id: setupId },
+      currency: "gbp",
+      amount_total: 500,
+      mode: "subscription",
+      payment_status: "paid",
+      subscription: "sub_test_multipin",
+    });
+    let sentCount = 0;
+    const summary = await dispatchAlerts(env.SKY, liveSnapshot, resolvedVapid, {
+      now: darkNow,
+      mode: "test",
+      fetcher: async () => {
+        sentCount++;
+        // Revoke subscription while pin 1 push is in flight.
+        await send("customer.subscription.deleted", { id: "sub_test_multipin" });
+        return new Response(null, { status: 201 });
+      },
+    });
+    assert.equal(sentCount, 1, "pin 2 must NOT send after mid-batch revocation");
+    assert.equal(summary.sent, 1);
+  }
+
+  // 2) Overlapping ticks cannot double-send the same pin.
+  {
+    const { env, send, register } = await payments();
+    const resolvedVapid = await resolveVapidConfig(env);
+    const sub = await makePushSubscriber("https://fcm.googleapis.com/fcm/send/overlap-5678");
+    const { setupId } = await register(sub, { pins: ["57.07,-3.66"], aurora: 30, cloud: 25 });
+    await send("checkout.session.completed", {
+      id: "cs_test_overlap",
+      metadata: { plan: "season_pass", setup_id: setupId },
+      currency: "gbp",
+      amount_total: 900,
+      mode: "payment",
+      payment_status: "paid",
+    });
+    let sendCount = 0;
+    const slowFetcher = async () => {
+      sendCount++;
+      await new Promise((r) => setTimeout(r, 15));
+      return new Response(null, { status: 201 });
+    };
+    const [r1, r2] = await Promise.all([
+      dispatchAlerts(env.SKY, liveSnapshot, resolvedVapid, { now: darkNow, mode: "test", fetcher: slowFetcher }),
+      dispatchAlerts(env.SKY, liveSnapshot, resolvedVapid, { now: darkNow, mode: "test", fetcher: slowFetcher }),
+    ]);
+    assert.equal(sendCount, 1, "overlapping ticks must only send once");
+    assert.equal(r1.sent + r2.sent, 1);
+  }
+
+  // 3) Stale 410 completing after update-push must NOT disable the newly reconnected subscription.
+  {
+    const { env, send, lookup, register } = await payments();
+    const resolvedVapid = await resolveVapidConfig(env);
+    const oldSub = await makePushSubscriber("https://fcm.googleapis.com/fcm/send/stale-old-aaaa");
+    const freshSub = await makePushSubscriber("https://updates.push.services.mozilla.com/wpush/v2/stale-new-bbbb");
+    const { setupId } = await register(oldSub, { pins: ["57.07,-3.66"], aurora: 30, cloud: 25 });
+    await send("checkout.session.completed", {
+      id: "cs_test_stale410",
+      metadata: { plan: "season_pass", setup_id: setupId },
+      currency: "gbp",
+      amount_total: 900,
+      mode: "payment",
+      payment_status: "paid",
+    });
+    const access = await lookup("session_id=cs_test_stale410");
+    await dispatchAlerts(env.SKY, liveSnapshot, resolvedVapid, {
+      now: darkNow,
+      mode: "test",
+      fetcher: async () => {
+        // User reconnects with a fresh subscription while the old endpoint returns 410.
+        const upd = await post(
+          { token: access.token, subscription: freshSub.subscription },
+          env,
+          "/api/alerts/update-push",
+        );
+        assert.equal(upd.status, 200);
+        return new Response(null, { status: 410 });
+      },
+    });
+    assert.equal((await lookup("token=" + access.token)).pushGone, false, "stale 410 must not mark new version gone");
+    const deliveredFresh = [];
+    const nextRun = await dispatchAlerts(env.SKY, liveSnapshot, resolvedVapid, {
+      now: darkNow + 5 * 60000,
+      mode: "test",
+      fetcher: async (url) => {
+        deliveredFresh.push(url);
+        return new Response(null, { status: 201 });
+      },
+    });
+    assert.equal(nextRun.sent, 1);
+    assert.deepEqual(deliveredFresh, [freshSub.subscription.endpoint]);
+  }
+
+  // 4) R2 state write failure increments summary.failed instead of silently returning failed: 0.
+  {
+    const { env, send, register } = await payments();
+    const resolvedVapid = await resolveVapidConfig(env);
+    const sub = await makePushSubscriber("https://fcm.googleapis.com/fcm/send/r2fail-9999");
+    const { setupId } = await register(sub, { pins: ["57.07,-3.66"], aurora: 30, cloud: 25 });
+    await send("checkout.session.completed", {
+      id: "cs_test_r2fail",
+      metadata: { plan: "season_pass", setup_id: setupId },
+      currency: "gbp",
+      amount_total: 900,
+      mode: "payment",
+      payment_status: "paid",
+    });
+    const origPut = env.SKY.put.bind(env.SKY);
+    env.SKY.put = async (key, ...args) => {
+      if (key.startsWith("alerts/state/")) throw new Error("r2 state write down");
+      return origPut(key, ...args);
+    };
+    const failSummary = await dispatchAlerts(env.SKY, liveSnapshot, resolvedVapid, {
+      now: darkNow,
+      mode: "test",
+      fetcher: async () => new Response(null, { status: 201 }),
+    });
+    assert.equal(failSummary.failed, 1);
+    assert.equal(failSummary.sent, 0);
+  }
 });
 
 await test("worker.scheduled dispatches real Web Push alerts after archiving a live snapshot", async (t) => {
@@ -1286,6 +1741,18 @@ await test("worker.scheduled dispatches real Web Push alerts after archiving a l
   const decrypted = await decryptRfc8291(pushed[0].init.body, sub);
   assert.match(decrypted.title, /Cairngorms/);
   assert.match(decrypted.body, /50% aurora.*8% cloud/);
+
+  // Scheduled dispatch halts cleanly when Stripe mode is missing/invalid, live key is on preview subject, or STRIPE_WEBHOOK_SECRET is missing.
+  pushed.length = 0;
+  const noStripeEnv = { ...env };
+  delete noStripeEnv.STRIPE_TEST_SECRET_KEY;
+  await worker.scheduled({}, noStripeEnv);
+  const liveOnPreviewEnv = { ...noStripeEnv, STRIPE_SECRET_KEY: "sk_live_preview_blocked_123" };
+  await worker.scheduled({}, liveOnPreviewEnv);
+  const noWebhookEnv = { ...env };
+  delete noWebhookEnv.STRIPE_WEBHOOK_SECRET;
+  await worker.scheduled({}, noWebhookEnv);
+  assert.equal(pushed.length, 0, "scheduled dispatch must not send when delivery readiness is incomplete");
 });
 await test("social preview tags, 1200x630 PNG card and favicon", async () => {
   const origin = "https://clearsky-aurora.matthewjohnston89.workers.dev";

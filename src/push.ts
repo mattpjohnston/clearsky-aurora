@@ -170,10 +170,7 @@ async function importVapidPrivateKey(rawPrivateKey: string, publicKeyBytes: Uint
   if (trimmed.startsWith("{")) return importJwkPrivateKey(trimmed, publicKeyBytes);
   const bytes = decodeBase64Url(trimmed);
   if (!bytes) return null;
-  if (bytes[0] === 0x7b) {
-    // Base64url-encoded JWK JSON ("{...}")
-    return importJwkPrivateKey(decoder.decode(bytes), publicKeyBytes);
-  }
+  // Check raw 32-byte P-256 scalar before JSON detection because a valid scalar may start with 0x7b ('{').
   if (bytes.byteLength === 32) {
     return crypto.subtle
       .importKey(
@@ -191,6 +188,11 @@ async function importVapidPrivateKey(rawPrivateKey: string, publicKeyBytes: Uint
         ["sign"],
       )
       .catch(() => null);
+  }
+  if (bytes[0] === 0x7b) {
+    // Base64url-encoded JWK JSON ("{...}")
+    const jwkKey = await importJwkPrivateKey(decoder.decode(bytes), publicKeyBytes);
+    if (jwkKey) return jwkKey;
   }
   return crypto.subtle
     .importKey("pkcs8", bytes, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"])
