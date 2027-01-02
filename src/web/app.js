@@ -5,6 +5,8 @@ import {
   freshness,
   read,
   H,
+  formatHour,
+  isIsoHour,
   linkedPlace,
   linkedHour,
   cloudUpdates,
@@ -196,14 +198,22 @@ function overview(row) {
 function namedPlace({ lat, lon, name }) {
   return locations.find((place) => place.lat === lat && place.lon === lon && place.name === name);
 }
+function updateReportLink() {
+  const report = el("localReport");
+  const local = namedPlace(state.pin);
+  report.hidden = !local || state.replay;
+  if (!local) {
+    report.removeAttribute("href");
+    return;
+  }
+  const row = series?.[state.h];
+  const iso = isIsoHour(new URLSearchParams(location.search).get("hour"));
+  report.href = "/tonight/" + local.slug + (row && !state.replay ? "?hour=" + formatHour(row.time, iso) : "");
+}
 function updateDetails() {
   const { pin } = state;
   set("place", pin.name);
-  const local = namedPlace(pin);
-  const report = el("localReport");
-  report.hidden = !local || state.replay;
-  if (local) report.href = "/tonight/" + local.slug;
-  else report.removeAttribute("href");
+  updateReportLink();
   set("county", pin.county ?? "");
   set("coords", coord(pin));
   set(
@@ -379,6 +389,7 @@ function scrub(focus = false) {
   const { replay, h } = state;
   const row = series[h];
   el("hour").value = h;
+  updateReportLink();
   const day = h === 0 && !replay && Date.now() < row.time + H ? "Now" : date(row.time);
   parts("stamp", day, time(row.time));
   reading("aVal", Math.round(row.aurora), "%");
@@ -460,7 +471,10 @@ function writeView(entry) {
     // A postcode or GPS fix belongs in the fragment so it never reaches the server.
     else url.hash = new URLSearchParams(county ? { lat, lon, name, county } : { lat, lon, name });
   }
-  if (!state.replay && state.h) url.searchParams.set("hour", series[state.h].time);
+  const currentHour = new URLSearchParams(location.search).get("hour");
+  const iso = isIsoHour(currentHour);
+  if (!state.replay && (state.h || (iso && currentHour != null)))
+    url.searchParams.set("hour", formatHour(series[state.h].time, iso));
   if (location.href === url.href) return;
   if (entry) history.pushState(entry, "", url);
   else history.replaceState(el("details").hidden ? null : history.state, "", url);

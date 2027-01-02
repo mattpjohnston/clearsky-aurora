@@ -25,7 +25,7 @@ await test("GET /health returns ok JSON", async () => {
 });
 
 import * as fc from "fast-check";
-import { read, tonight, effectiveCloud, outlook, H } from "../src/web/sky.js";
+import { read, tonight, effectiveCloud, outlook, linkedHour, H } from "../src/web/sky.js";
 const origin = "https://example.test";
 const get = (path, env = {}) => worker.fetch(new Request(origin + path), env);
 const post = (body, key, env = {}) =>
@@ -1009,22 +1009,68 @@ await test("home links every report and renders the requested pin and hour in th
   const home = await page("");
   for (const link of locations) assert.ok(home.includes('href="' + link + '"'), link);
   assert.match(home, /Oldest inputs.*NOAA 9m ago.*MET Norway 3h ago/);
-  for (const [query, place, cloud] of [
-    ["?spot=Shetland", "Shetland", 65],
-    ["?spot=london&hour=7", "London", 2],
-    ["?spot=london&hour=1798844400000", "London", 2],
+  for (const [query, place, cloud, hour] of [
+    ["?spot=Shetland", "Shetland", 65, Date.UTC(2027, 0, 1, 16)],
+    ["?spot=london&hour=7", "London", 2, Date.UTC(2027, 0, 1, 23)],
+    ["?spot=london&hour=1798844400000", "London", 2, 1798844400000],
   ]) {
     const html = await page(query);
     assert.ok(html.includes('rel="canonical" href="' + base + '/"'));
     const details = html.match(/<div id="details">(.+?)<div id="overview"/s)[1];
     assert.ok(details.includes(">" + place + "</h2>"));
     assert.match(details, place === "Shetland" ? /Cloud all night/ : /Clear skies, no aurora expected/);
-    assert.ok(details.includes('href="/tonight/' + place.toLowerCase() + '"'));
+    assert.ok(details.includes('href="/tonight/' + place.toLowerCase() + "?hour=" + hour + '"'));
     assert.match(html, new RegExp('id="cVal">' + cloud + "%"));
     assert.match(html, /id="mVal">\d+%/);
     assert.ok(metadata(html)[3].description.includes(place));
   }
   assert.doesNotMatch(await page("?spot=invalid"), /\/tonight\/invalid/);
+});
+
+await test("report and home links preserve a valid forecast hour while canonical stays clean", async (t) => {
+  const now = Date.UTC(2027, 0, 1, 16);
+  t.mock.method(Date, "now", () => now);
+  const cloud = Array(49).fill(40);
+  cloud[0] = 70;
+  cloud[4] = 90;
+  cloud[6] = 5;
+  const readings = {
+    field: Array(3159).fill(42),
+    places: [{ name: "Edinburgh", lat: 55.95, lon: -3.19, cloud, updated: now - 2 * 60000 }],
+  };
+  const future = now + 4 * H;
+  const page = async (path) => (await report(path, "GET", "live", readings)).text();
+  assert.equal(linkedHour(new URLSearchParams({ hour: future.toString() }), now), 4);
+  assert.equal(linkedHour(new URLSearchParams({ hour: new Date(future).toISOString() }), now), 4);
+  assert.equal(linkedHour(new URLSearchParams({ hour: "invalid" }), now), null);
+  for (const [hour, expected] of [
+    [future.toString(), String(future)],
+    [new Date(future).toISOString(), new Date(future).toISOString()],
+  ]) {
+    const html = await page("/tonight/edinburgh?hour=" + hour);
+    assert.match(html, /<p class="answer">Cloud blocked<span>.*1 Jan 2027.*Cloud opacity is 90% at 20:00 GMT/s);
+    assert.match(html, /Cloud opacity<\/dt>\s*<dd>90%<\/dd>/);
+    assert.match(html, /Aurora probability<\/dt>\s*<dd>42%<\/dd>/);
+    assert.match(html, /Moon illumination<\/dt>\s*<dd>37%<\/dd>/);
+    assert.match(html, /Cloud and moon for <time datetime="2027-01-01T20:00:00.000Z">1 Jan 20:00 GMT<\/time>/);
+    assert.ok(html.includes('<link rel="canonical" href="' + base + '/tonight/edinburgh"'));
+    assert.doesNotMatch(html, /<link rel="canonical" href="[^"]+\?/);
+    assert.ok(html.includes('href="/?spot=edinburgh&amp;hour=' + expected + '"'));
+    assert.doesNotMatch(html, /Best chance tonight in Edinburgh/);
+    const home = await page("/?spot=edinburgh&hour=" + hour);
+    assert.ok(home.includes('href="/tonight/edinburgh?hour=' + expected + '"'));
+    assert.ok(home.includes('<link rel="canonical" href="' + base + '/"'));
+  }
+  for (const hour of ["999", "invalid", String(now + 49 * H), String(now - H)]) {
+    const html = await page("/tonight/edinburgh?hour=" + hour);
+    assert.match(html, /<p class="answer">Aurora possible<span>.*Cloud opacity is 70% at 16:00 GMT/s);
+    assert.match(html, /Cloud opacity<\/dt>\s*<dd>70%<\/dd>/);
+    assert.ok(html.includes('<link rel="canonical" href="' + base + '/tonight/edinburgh"'));
+    assert.doesNotMatch(html, /<link rel="canonical" href="[^"]+\?/);
+  }
+  const current = await page("/tonight/edinburgh?hour=0");
+  assert.match(current, /<p class="answer">Not fully dark<span>/);
+  assert.match(current, /Cloud opacity<\/dt>\s*<dd>70%<\/dd>/);
 });
 
 await test("terrain downloads separately from the map script", async () => {
