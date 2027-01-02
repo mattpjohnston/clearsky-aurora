@@ -209,13 +209,7 @@ function home(data: Snapshot | undefined, place: Location | undefined, params: U
           <button inert id="locate" data-icon="target">
             <span>Find a place</span>
           </button>
-          <button
-            inert
-            id="alerts"
-            class="primary"
-            data-icon="bell"
-            aria-label="Alerts. Notification delivery is not yet available"
-          >
+          <button inert id="alerts" data-icon="bell">
             Alerts
           </button>
         </header>

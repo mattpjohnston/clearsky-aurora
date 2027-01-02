@@ -13,7 +13,7 @@
     "format:check": "oxfmt --check 'src/**/*.{js,ts,tsx,html,css}' test *.ts package.json knip.json",
     "lint": "oxlint --type-aware --deny-warnings src test *.ts",
     "unused": "knip",
-    "test:browser": "node test/browser.mjs"
+    "test:browser": "node test/browser.mjs && node --test test/tap-targets.mjs && node --test test/alerts-waitlist.mjs"
   },
   "dependencies": {
     "hono": "^5.0.6"

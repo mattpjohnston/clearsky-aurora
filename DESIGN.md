@@ -70,4 +70,4 @@ Lead with the viewing verdict. Show the oldest sample age once and name the feed
 
 Draw straight segments between consecutive aurora and cloud observations. Mark only isolated observations and the selected hour with squares. Shade darkness and distinguish clear, dark hours. Show moon illumination as a reading only. Let the slider move by keyboard as well as touch. Respect reduced motion and keep the current sample visible when playback stops.
 
-Give Alerts the only filled action on the map. Keep playback neutral. Use a single filled submit action in each form and return focus to the opener on dismissal.
+Keep map header controls and playback neutral, with Alerts quieter than Find a place while alerts remain a waitlist. Use a single filled submit action in each form and return focus to the opener on dismissal.

@@ -146,6 +146,7 @@ button {
   align-items: center;
   justify-content: center;
   gap: var(--sm);
+  min-width: var(--target);
   min-height: var(--target);
   padding: 0 var(--lg);
   border: var(--hair) solid var(--line);
@@ -222,6 +223,19 @@ header {
   height: var(--mark);
   color: var(--primary);
 }
+#alerts {
+  background: var(--surface);
+  color: var(--subtle);
+  font-weight: var(--normal);
+}
+#alerts:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+#alerts:active {
+  background: var(--pressed);
+  color: var(--text);
+}
 #about,
 #target,
 #back {
@@ -284,6 +298,7 @@ main {
   paint-order: stroke fill;
 }
 #markers button {
+  justify-content: flex-start;
   gap: var(--xs);
   padding: 0;
   border: 0;
@@ -520,7 +535,6 @@ dialog {
 #cloudLayers,
 .metrics b,
 dd,
-#pins code,
 input[type="number"] {
   font-family: var(--mono);
   font-weight: var(--normal);
@@ -631,6 +645,7 @@ dd {
   font-size: var(--caption);
   padding-inline: var(--sm);
 }
+#locate,
 #save,
 #export,
 #gps {
@@ -707,8 +722,7 @@ label {
   display: block;
   margin: var(--md) 0;
 }
-#options label,
-#pins label {
+#options label {
   display: flex;
   align-items: center;
   min-height: var(--target);
@@ -722,9 +736,33 @@ input[type="checkbox"] {
   height: var(--icon);
   margin: 0;
 }
-#pins code {
-  font-size: var(--small);
-  margin-left: auto;
+#waitlist .field {
+  margin-block: var(--lg);
+}
+#waitlist label {
+  margin: 0;
+  font-weight: var(--medium);
+}
+#waitlist .hint {
+  display: block;
+  color: var(--subtle);
+  font-size: var(--caption);
+  margin-top: var(--xs);
+}
+#waitlistEmail {
+  margin-top: var(--sm);
+}
+#waitlistEmail:user-invalid,
+#waitlistEmail[aria-invalid="true"] {
+  border-color: var(--warning);
+}
+#waitlistError {
+  color: var(--warning);
+  font-size: var(--caption);
+  margin: var(--xs) 0 0;
+}
+#waitlistError:empty {
+  display: none;
 }
 #searchMessage {
   grid-column: 1/-1;
@@ -784,11 +822,17 @@ input[type="checkbox"] {
   font-size: var(--body);
 }
 #gps,
-#pay {
+#joinWaitlist {
   width: 100%;
 }
 #message {
   color: var(--warning);
+}
+#message.pending {
+  color: var(--subtle);
+}
+#message.confirmed {
+  color: var(--primary);
 }
 #message:empty {
   display: none;
@@ -1244,6 +1288,8 @@ input[type="checkbox"] {
 
   #target {
     margin-inline-start: auto;
+    justify-content: end;
+    text-align: end;
   }
 }
 
