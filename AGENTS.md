@@ -58,6 +58,7 @@ This repository implements **ONLY Brief #3 — ClearSky Aurora** from the Drop 1
    - Click anywhere on the map to drop a pin -> 48h sparkline (Aurora % vs Cloud % vs Moon %) + astronomical darkness window.
    - One-tap **"Use My Location / Postcode"** -> instant verdict: **"Should I grab my camera tonight? YES / MAYBE / CLOUD-BLOCKED"**.
    - **4K Camera-Planning Card Export** (client-side PNG download).
-4. **Day-1 Payment Hook (Stripe Test Mode Checkout, Zero Account Wall):**
-   - One-tap **"Alert me only when skies are clear"** CTA opening Dual-Gate Clear-Sky Alerts drawer (up to 5 pins, aurora threshold %, max cloud % <= 25%, alert channel).
-   - `POST /api/checkout` supporting `plan: "season_pass"` (£9 one-time Winter 2026/27 Season Pass) and `plan: "monthly_alerts"` (£5/mo Dual-Gate Clear-Sky Alerts) via Stripe Checkout Sessions API using `env.STRIPE_TEST_SECRET_KEY` (strict `sk_test_` guard), plus `/checkout/success` and `/checkout/cancel` handling.
+4. **Alerts Waitlist (Free Coming-Soon Sign-Up, No Charge):**
+   - Quiet header **Alerts** button (not the brightest or most prominent control on the page) opening a free coming-soon email waitlist dialog that states alerts are not live yet, explains what the email is used for, and confirms there is no charge.
+   - `POST /api/waitlist` validates and normalizes email addresses, applies a modest per-IP rate limit and same-origin guard, and persists entries to the existing `SKY` R2 bucket under `waitlist/<sha256>.json` without calling Stripe or sending email.
+   - Existing Stripe checkout, webhook, and entitlement routes (`/api/checkout`, `/api/stripe/webhook`, `/api/entitlement`, `/checkout/success`, `/checkout/cancel`) remain untouched and unlinked from the Alerts flow while alert delivery is not live.
