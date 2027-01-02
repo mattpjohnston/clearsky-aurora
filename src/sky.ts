@@ -279,13 +279,13 @@ type History = Record<
   number,
   Snapshot & Partial<Omit<Awaited<ReturnType<typeof solarWind>>, "observed"> & { bzObserved: number | null }>
 >;
-export async function archive(bucket: R2Bucket) {
+export async function archive(bucket: R2Bucket): Promise<Snapshot | undefined> {
   const now = Date.now();
   const key = Math.floor(now / bucketSpan) * bucketSpan;
   const earlier = await bucket.get("latest.json");
   const previous = await earlier?.json<Snapshot>();
   const [data, wind] = await Promise.all([grid(false, true, previous), solarWind()]);
-  if (data.mode !== "live") return;
+  if (data.mode !== "live") return undefined;
   const { observed: bzObserved, ...solar } = wind;
   const snapshot = { ...data, ...solar, bzObserved };
 
@@ -311,4 +311,5 @@ export async function archive(bucket: R2Bucket) {
     await bucket.put("history.json", JSON.stringify(Object.fromEntries(ordered)));
   }
   await bucket.put("latest.json", JSON.stringify(snapshot), { customMetadata: { archivedBucket: String(key) } });
+  return snapshot;
 }

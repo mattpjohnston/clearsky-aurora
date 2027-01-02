@@ -1,7 +1,8 @@
 import relief from "./web/relief.jpg?inline";
+import { dispatchAlerts, registerPush, sendTestAlert, updatePushSubscription } from "./alerts";
 import { entitlement, webhook } from "./entitlements";
-import { checkout, stripeMode } from "./checkout";
-import { waitlist } from "./waitlist";
+import { alertsConfig, checkout, stripeMode } from "./checkout";
+import { resolveVapidConfig } from "./push";
 import preview from "./web/og.png?inline";
 import { faviconIco } from "./favicon";
 import faviconSvg from "./web/favicon.svg?raw";
@@ -14,8 +15,11 @@ import map from "./web/map.js?raw";
 import sky from "./web/sky.js?raw";
 import destination from "./web/destination.js?raw";
 import catalogue from "./web/locations.js?raw";
+import serviceWorker from "./web/sw.js?raw";
 import mono from "./web/paper-mono.woff2?inline";
 import sans from "./web/instrument-sans.woff2?inline";
+
+export { dispatchAlerts } from "./alerts";
 
 export interface Env {
   SKY?: R2Bucket;
@@ -23,7 +27,11 @@ export interface Env {
   STRIPE_SECRET_KEY?: string;
   STRIPE_WEBHOOK_SECRET?: string;
   STRIPE_TEST_SECRET_KEY?: string;
+  VAPID_PUBLIC_KEY?: string;
+  VAPID_PRIVATE_KEY?: string;
+  VAPID_SUBJECT?: string;
 }
+
 // Decode each static file on its first request so map HTML never pays for the images.
 function binaryAsset(url: string, type: string) {
   let bytes: Uint8Array | undefined;
@@ -50,24 +58,50 @@ const assets = new Map([
 ]);
 export default {
   async scheduled(_event: ScheduledController, env: Env) {
-    if (env.SKY) await archive(env.SKY);
+    if (!env.SKY) return;
+    const snapshot = await archive(env.SKY);
+    if (!snapshot || snapshot.mode !== "live") return;
+    const vapid = await resolveVapidConfig(env);
+    if (!vapid) return;
+    const mode = stripeMode(env.STRIPE_SECRET_KEY || env.STRIPE_TEST_SECRET_KEY);
+    await dispatchAlerts(env.SKY, snapshot, vapid, { now: Date.now(), mode });
   },
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
-    if (path === "/api/waitlist") {
+    if (path === "/api/alerts/register-push") {
       if (request.method !== "POST") return new Response(null, { status: 405, headers: { Allow: "POST" } });
-      return waitlist(request, env.SKY, env.WAITLIST_LIMITER);
+      return registerPush(request, env.SKY, env.WAITLIST_LIMITER);
+    }
+    if (path === "/api/alerts/test") {
+      if (request.method !== "POST") return new Response(null, { status: 405, headers: { Allow: "POST" } });
+      return sendTestAlert(request, env);
+    }
+    if (path === "/api/alerts/update-push") {
+      if (request.method !== "POST") return new Response(null, { status: 405, headers: { Allow: "POST" } });
+      return updatePushSubscription(request, env);
+    }
+    if (path === "/api/checkout") {
+      if (request.method !== "POST") return new Response(null, { status: 405, headers: { Allow: "POST" } });
+      return checkout(request, env);
     }
     const stripeKey = env.STRIPE_SECRET_KEY || env.STRIPE_TEST_SECRET_KEY;
-    if (path === "/api/checkout" && request.method === "POST")
-      return checkout(request, stripeKey, Boolean(env.SKY && env.STRIPE_WEBHOOK_SECRET));
     if (path === "/api/stripe/webhook" && request.method === "POST")
       return webhook(request, env.SKY, env.STRIPE_WEBHOOK_SECRET, stripeMode(stripeKey));
     if (path === "/api/entitlement" && request.method === "GET")
       return entitlement(url.searchParams, env.SKY, stripeMode(stripeKey));
     const head = request.method === "HEAD";
     if (!head && request.method !== "GET") return new Response(null, { status: 405 });
+    if (path === "/api/alerts/config") return alertsConfig(env, head);
+    if (path === "/sw.js") {
+      return new Response(head ? null : serviceWorker, {
+        headers: {
+          "Content-Type": "text/javascript; charset=utf-8",
+          "Cache-Control": "no-cache",
+          "X-Content-Type-Options": "nosniff",
+        },
+      });
+    }
     const file = files.get(path);
     if (file) {
       const bytes = file.body();

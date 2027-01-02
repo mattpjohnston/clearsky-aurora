@@ -1,6 +1,7 @@
 import type { Snapshot } from "../sky";
 import type { Location } from "./locations.js";
 export const H: number;
+export function sun(lat: number, lon: number, date: number): number;
 export function isIsoHour(value: string | null | undefined): boolean;
 export function formatHour(time: number, iso: boolean): string;
 type Reading = {

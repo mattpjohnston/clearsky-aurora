@@ -1,4 +1,4 @@
-import { validateDestination } from "./destination.js";
+import { inForecastGrid } from "./destination.js";
 import {
   activity,
   clearHour,
@@ -66,8 +66,9 @@ try {
     .slice(0, 5);
 } catch {}
 const modal = el("modal");
-let waitlistRequest = 0;
-let waitlistEdited = false;
+let alertsRequest = 0;
+let alertsConfig = null;
+let activeSetup = null;
 function setModalMessage(text, tone = "warning") {
   const node = el("message");
   node.textContent = text;
@@ -77,12 +78,11 @@ function setModalMessage(text, tone = "warning") {
 function open(title, id) {
   set("title", title);
   setModalMessage("");
-  for (const name of ["search", "options", "waitlist", "info", "access"]) el(name).hidden = name !== id;
+  for (const name of ["search", "options", "payment", "info", "access"]) el(name).hidden = name !== id;
   modal.showModal();
 }
 modal.addEventListener("close", () => {
-  ++waitlistRequest;
-  waitlistEdited = false;
+  ++alertsRequest;
 });
 el("close").onclick = () => modal.close();
 el("layers").onclick = () => open("Map layers", "options");
@@ -583,7 +583,7 @@ const aliases = new Map([
 ]);
 let lookup = 0;
 function inForecastArea(lat, lon) {
-  return lat >= 40 && lat <= 78 && lon >= -35 && lon <= 45;
+  return inForecastGrid(lat, lon);
 }
 function searchMessage(message, invalid = false) {
   el("matches").replaceChildren();
@@ -754,64 +754,314 @@ el("save").onclick = () => {
   }
   store();
 };
-function setWaitlistError(text) {
-  set("waitlistError", text);
-  const input = el("waitlistEmail");
-  input.setAttribute("aria-invalid", text ? "true" : "false");
-  input.setAttribute("aria-describedby", text ? "waitlistHint waitlistError" : "waitlistHint");
+function decodeVapidKey(value) {
+  const unpadded = value.replace(/=+$/, "");
+  const padded = unpadded.replaceAll("-", "+").replaceAll("_", "/") + "=".repeat((4 - (unpadded.length % 4)) % 4);
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
 }
-el("alerts").onclick = () => {
-  ++waitlistRequest;
-  waitlistEdited = false;
-  el("waitlist").reset();
-  el("joinWaitlist").disabled = false;
-  setWaitlistError("");
-  open("Alerts waitlist", "waitlist");
-  el("waitlistEmail").focus();
-};
-el("waitlistEmail").oninput = () => {
-  waitlistEdited = true;
-  setWaitlistError("");
-  if (el("message").classList.contains("confirmed")) setModalMessage("");
-};
-el("waitlistEmail").onblur = () => {
-  if (!waitlistEdited) return;
-  const value = el("waitlistEmail").value;
-  if (!value.trim()) return;
-  const valid = validateDestination("Email", value);
-  if (!valid || valid.length > 254) setWaitlistError("Enter a valid email address, such as person@example.com.");
-};
-el("waitlist").onsubmit = async (e) => {
-  e.preventDefault();
-  const input = el("waitlistEmail");
-  const email = validateDestination("Email", input.value);
-  if (!email || email.length > 254) {
-    setWaitlistError("Enter a valid email address, such as person@example.com.");
-    input.focus();
+function setDeliveryStatus(text, tone = "warning") {
+  const node = el("deliveryStatus");
+  node.textContent = text;
+  node.classList.toggle("confirmed", tone === "confirmed");
+  node.classList.toggle("pending", tone === "pending");
+}
+function setFieldInvalid(id, invalid) {
+  el(id).setAttribute("aria-invalid", invalid ? "true" : "false");
+}
+function readAlertSettings() {
+  const checked = [...el("pins").querySelectorAll('input[name="pin"]:checked')];
+  if (!checked.length)
+    return { ok: false, error: "Select at least one pin.", focusEl: el("pins").querySelector("input") };
+  const pins = checked.map((input) => input.value);
+  for (const pin of pins) {
+    const [lat, lon] = pin.split(",").map(Number);
+    if (!inForecastArea(lat, lon)) {
+      return {
+        ok: false,
+        error: "Choose pins inside the UK, Ireland, Iceland or Scandinavia forecast grid.",
+        focusEl: checked[0],
+      };
+    }
+  }
+  const aurora = Number(el("min").value);
+  if (!Number.isFinite(aurora) || aurora < 1 || aurora > 100) {
+    setFieldInvalid("min", true);
+    return { ok: false, error: "Enter a minimum aurora probability between 1% and 100%.", focusEl: el("min") };
+  }
+  setFieldInvalid("min", false);
+  const cloud = Number(el("max").value);
+  if (!Number.isFinite(cloud) || cloud < 0 || cloud > 25) {
+    setFieldInvalid("max", true);
+    return { ok: false, error: "Enter a maximum cloud opacity between 0% and 25%.", focusEl: el("max") };
+  }
+  setFieldInvalid("max", false);
+  return { ok: true, pins, aurora, cloud, signature: JSON.stringify([pins, aurora, cloud]) };
+}
+function updatePlanCopy() {
+  const mode = alertsConfig?.mode;
+  const ready = Boolean(alertsConfig?.ready);
+  const testMode = mode === "test";
+  const select = el("plan");
+  const seasonOption = select.querySelector('option[value="season_pass"]');
+  const monthlyOption = select.querySelector('option[value="monthly_alerts"]');
+  seasonOption.textContent = testMode
+    ? "£9 winter pass to 30 April 2027 — Test checkout, no charge"
+    : "£9 winter pass to 30 April 2027";
+  monthlyOption.textContent = testMode ? "£5 per month — Test checkout, no charge" : "£5 per month";
+  el("planNote").hidden = !testMode;
+  const monthly = select.value === "monthly_alerts";
+  if (!alertsConfig) {
+    set("pay", "Checking alert delivery…");
+    el("pay").disabled = true;
+    el("enablePush").disabled = true;
     return;
   }
-  const reqId = ++waitlistRequest;
-  setWaitlistError("");
-  setModalMessage("Saving your email…", "pending");
-  el("joinWaitlist").disabled = true;
+  if (!ready) {
+    set("pay", "Alerts checkout unavailable");
+    el("pay").disabled = true;
+    el("enablePush").disabled = true;
+    return;
+  }
+  set(
+    "pay",
+    testMode
+      ? monthly
+        ? "Continue to test checkout (£5/month, no charge)"
+        : "Continue to test checkout (£9, no charge)"
+      : monthly
+        ? "Pay £5/month for alerts"
+        : "Pay £9 for winter alerts",
+  );
+  el("pay").disabled = false;
+  el("enablePush").disabled = false;
+}
+async function loadAlertsConfig() {
   try {
-    const res = await fetch("/api/waitlist", {
+    const res = await fetch("/api/alerts/config", { cache: "no-store", signal: AbortSignal.timeout(6000) });
+    if (!res.ok) throw Error();
+    const data = await res.json();
+    return {
+      mode: typeof data?.mode === "string" ? data.mode : "unavailable",
+      ready: Boolean(data?.ready),
+      vapidPublicKey: typeof data?.vapidPublicKey === "string" ? data.vapidPublicKey : null,
+    };
+  } catch {
+    return { mode: "unavailable", ready: false, vapidPublicKey: null };
+  }
+}
+async function subscribeBrowserPush(vapidPublicKey, { forceRefresh = false } = {}) {
+  if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window))
+    return { ok: false, error: "This browser does not support web push notifications." };
+  let permission;
+  try {
+    permission = await Notification.requestPermission();
+  } catch {
+    return { ok: false, error: "Could not request notification permission in this browser." };
+  }
+  if (permission !== "granted") {
+    return {
+      ok: false,
+      error: "Notifications are blocked in this browser. Allow notifications for this site to enable alerts.",
+    };
+  }
+  try {
+    const registration = await navigator.serviceWorker.register("/sw.js");
+    const sw = registration.pushManager ? registration : await navigator.serviceWorker.ready;
+    let sub = await sw.pushManager.getSubscription();
+    if (sub && forceRefresh) {
+      await sub.unsubscribe().catch(() => {});
+      sub = null;
+    }
+    if (!sub) {
+      sub = await sw.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: decodeVapidKey(vapidPublicKey),
+      });
+    }
+    const json = typeof sub.toJSON === "function" ? sub.toJSON() : null;
+    if (!json?.endpoint || !json.keys?.p256dh || !json.keys?.auth)
+      return { ok: false, error: "This browser returned an incomplete push subscription." };
+    return {
+      ok: true,
+      subscription: {
+        endpoint: json.endpoint,
+        keys: { p256dh: json.keys.p256dh, auth: json.keys.auth },
+      },
+    };
+  } catch {
+    return { ok: false, error: "Could not register this browser for push alerts. Try again." };
+  }
+}
+async function registerAlertSetup(subscription, settings) {
+  const res = await fetch("/api/alerts/register-push", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      subscription,
+      pins: settings.pins,
+      aurora: settings.aurora,
+      cloud: settings.cloud,
+    }),
+    signal: AbortSignal.timeout(8000),
+  });
+  const result = await res.json().catch(() => null);
+  if (!res.ok || !result?.setupId || !result?.maskedEndpoint) {
+    return { ok: false, error: result?.error || "Could not save your browser push address. Try again." };
+  }
+  return { ok: true, setupId: result.setupId, maskedEndpoint: result.maskedEndpoint };
+}
+el("plan").onchange = () => updatePlanCopy();
+el("min").oninput = () => setFieldInvalid("min", false);
+el("max").oninput = () => setFieldInvalid("max", false);
+el("alerts").onclick = async () => {
+  const reqId = ++alertsRequest;
+  alertsConfig = null;
+  setDeliveryStatus("");
+  setFieldInvalid("min", false);
+  setFieldInvalid("max", false);
+  setFieldInvalid("deliveryAddress", false);
+  el("pins").replaceChildren();
+  const candidates = (saved.length ? saved : [state.pin]).slice(0, 5);
+  let hasOutOfGrid = false;
+  for (const p of candidates) {
+    const label = document.createElement("label");
+    const check = document.createElement("input");
+    const valid = inForecastArea(p.lat, p.lon);
+    check.type = "checkbox";
+    check.name = "pin";
+    check.value = coord(p);
+    check.checked = valid;
+    if (!valid) hasOutOfGrid = true;
+    const text = document.createElement("span");
+    text.textContent = placeName(p);
+    const coordinates = document.createElement("code");
+    coordinates.textContent = coord(p);
+    label.append(check, text, coordinates);
+    el("pins").append(label);
+  }
+  el("deliveryAddress").value = activeSetup ? "Browser push · " + activeSetup.maskedEndpoint : "";
+  if (activeSetup) setDeliveryStatus("This browser is registered for alerts.", "confirmed");
+  else if (hasOutOfGrid) setDeliveryStatus("Only pins inside the UK and Nordics forecast grid can receive alerts.");
+  updatePlanCopy();
+  open("Clear-sky alerts", "payment");
+  const config = await loadAlertsConfig();
+  if (reqId !== alertsRequest || !modal.open || el("payment").hidden) return;
+  alertsConfig = config;
+  updatePlanCopy();
+  if (!config.ready) {
+    setModalMessage("Browser alert delivery is unavailable right now. Checkout is disabled.");
+  }
+};
+el("enablePush").onclick = async () => {
+  if (!alertsConfig?.ready || !alertsConfig.vapidPublicKey) {
+    setModalMessage("Browser alert delivery is unavailable right now. Checkout is disabled.");
+    return;
+  }
+  const settings = readAlertSettings();
+  if (!settings.ok) {
+    setModalMessage(settings.error);
+    settings.focusEl?.focus();
+    return;
+  }
+  const reqId = ++alertsRequest;
+  setModalMessage("");
+  setFieldInvalid("deliveryAddress", false);
+  setDeliveryStatus("Requesting browser notification permission…", "pending");
+  el("enablePush").disabled = true;
+  try {
+    const subResult = await subscribeBrowserPush(alertsConfig.vapidPublicKey);
+    if (reqId !== alertsRequest || !modal.open || el("payment").hidden) return;
+    if (!subResult.ok) {
+      setFieldInvalid("deliveryAddress", true);
+      setDeliveryStatus(subResult.error);
+      return;
+    }
+    setDeliveryStatus("Registering this browser for alerts…", "pending");
+    const reg = await registerAlertSetup(subResult.subscription, settings);
+    if (reqId !== alertsRequest || !modal.open || el("payment").hidden) return;
+    if (!reg.ok) {
+      setFieldInvalid("deliveryAddress", true);
+      setDeliveryStatus(reg.error);
+      return;
+    }
+    activeSetup = {
+      setupId: reg.setupId,
+      maskedEndpoint: reg.maskedEndpoint,
+      signature: settings.signature,
+      subscription: subResult.subscription,
+    };
+    el("deliveryAddress").value = "Browser push · " + reg.maskedEndpoint;
+    setFieldInvalid("deliveryAddress", false);
+    setDeliveryStatus("This browser is registered for alerts.", "confirmed");
+  } catch {
+    if (reqId !== alertsRequest || !modal.open || el("payment").hidden) return;
+    setFieldInvalid("deliveryAddress", true);
+    setDeliveryStatus("Could not register this browser. Try again.");
+  } finally {
+    if (reqId === alertsRequest && alertsConfig?.ready) el("enablePush").disabled = false;
+  }
+};
+el("payment").onsubmit = async (e) => {
+  e.preventDefault();
+  if (!alertsConfig?.ready) {
+    setModalMessage("Browser alert delivery is unavailable right now. Checkout is disabled.");
+    return;
+  }
+  const settings = readAlertSettings();
+  if (!settings.ok) {
+    setModalMessage(settings.error);
+    settings.focusEl?.focus();
+    return;
+  }
+  if (!activeSetup?.setupId || !el("deliveryAddress").value.trim()) {
+    setFieldInvalid("deliveryAddress", true);
+    setDeliveryStatus("Click Enable browser alerts to register this browser before checkout.");
+    el("enablePush").focus();
+    return;
+  }
+  const reqId = ++alertsRequest;
+  setModalMessage("Opening checkout…", "pending");
+  el("pay").disabled = true;
+  el("enablePush").disabled = true;
+  try {
+    let setupId = activeSetup.setupId;
+    if (activeSetup.signature !== settings.signature) {
+      const refreshed = await registerAlertSetup(activeSetup.subscription, settings);
+      if (reqId !== alertsRequest || !modal.open || el("payment").hidden) return;
+      if (!refreshed.ok) {
+        setModalMessage(refreshed.error);
+        return;
+      }
+      activeSetup = {
+        ...activeSetup,
+        setupId: refreshed.setupId,
+        maskedEndpoint: refreshed.maskedEndpoint,
+        signature: settings.signature,
+      };
+      setupId = refreshed.setupId;
+      el("deliveryAddress").value = "Browser push · " + refreshed.maskedEndpoint;
+    }
+    const res = await fetch("/api/checkout", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ email }),
+      body: JSON.stringify({ plan: el("plan").value, setupId }),
       signal: AbortSignal.timeout(8000),
     });
     const result = await res.json().catch(() => null);
-    if (reqId !== waitlistRequest || !modal.open || el("waitlist").hidden) return;
-    if (!res.ok) return setModalMessage(result?.error || "Could not save your email. Try again.");
-    waitlistEdited = false;
-    el("waitlist").reset();
-    setModalMessage("You are on the waitlist. We will email you when alerts launch. There is no charge.", "confirmed");
+    if (reqId !== alertsRequest || !modal.open || el("payment").hidden) return;
+    if (!res.ok || !result?.url) return setModalMessage(result?.error || "Could not reach checkout. Try again.");
+    location.assign(result.url);
   } catch {
-    if (reqId !== waitlistRequest || !modal.open || el("waitlist").hidden) return;
-    setModalMessage("Could not reach the waitlist. Try again.");
+    if (reqId !== alertsRequest || !modal.open || el("payment").hidden) return;
+    setModalMessage("Could not reach checkout. Try again.");
   } finally {
-    if (reqId === waitlistRequest) el("joinWaitlist").disabled = false;
+    if (reqId === alertsRequest && alertsConfig?.ready) {
+      el("pay").disabled = false;
+      el("enablePush").disabled = false;
+    }
   }
 };
 el("export").onclick = () => {
@@ -1115,21 +1365,97 @@ function checkoutReturn() {
   const query = new URLSearchParams({ [field]: params.get(field) ?? "" });
   open("Checking access", "access");
   let timer;
+  let activeToken = null;
   const controller = new AbortController();
   modal.addEventListener(
     "close",
     () => {
       controller.abort();
       clearTimeout(timer);
+      activeToken = null;
       history.replaceState(null, "", "/");
       el("magic").removeAttribute("href");
       el("accessUrl").value = "";
+      el("accessDelivery").hidden = true;
+      el("reconnectPush").hidden = true;
+      el("confirmed").hidden = true;
     },
     { once: true },
   );
+  el("sendTest").onclick = async () => {
+    if (!activeToken) return;
+    el("sendTest").disabled = true;
+    setModalMessage("Sending test alert…", "pending");
+    try {
+      const res = await fetch("/api/alerts/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: activeToken }),
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]),
+      });
+      const result = await res.json().catch(() => null);
+      if (controller.signal.aborted) return;
+      if (res.ok && result?.ok) {
+        const label = result.maskedEndpoint ? " (" + result.maskedEndpoint + ")" : "";
+        setModalMessage("Alert accepted by push service" + label + ".", "confirmed");
+        return;
+      }
+      if (res.status === 410 || result?.gone) {
+        el("reconnectPush").hidden = false;
+        setModalMessage(
+          result?.error || "This browser subscription expired. Click Re-enable browser alerts to reconnect.",
+        );
+        return;
+      }
+      setModalMessage(result?.error || "The push service did not accept the test alert. Try again.");
+    } catch {
+      if (!controller.signal.aborted) setModalMessage("Could not reach the alert service. Try again.");
+    } finally {
+      if (!controller.signal.aborted) el("sendTest").disabled = false;
+    }
+  };
+  el("reconnectPush").onclick = async () => {
+    if (!activeToken) return;
+    el("reconnectPush").disabled = true;
+    setModalMessage("Reconnecting browser alerts…", "pending");
+    try {
+      const config = await loadAlertsConfig();
+      if (controller.signal.aborted) return;
+      if (!config.ready || !config.vapidPublicKey) {
+        setModalMessage("Browser alert delivery is unavailable right now.");
+        return;
+      }
+      const subResult = await subscribeBrowserPush(config.vapidPublicKey, { forceRefresh: true });
+      if (controller.signal.aborted) return;
+      if (!subResult.ok) {
+        setModalMessage(subResult.error);
+        return;
+      }
+      const res = await fetch("/api/alerts/update-push", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: activeToken, subscription: subResult.subscription }),
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]),
+      });
+      const result = await res.json().catch(() => null);
+      if (controller.signal.aborted) return;
+      if (!res.ok || !result?.ok) {
+        setModalMessage(result?.error || "Could not update your browser subscription. Try again.");
+        return;
+      }
+      set("accessDelivery", "Delivery address: Browser push · " + result.maskedEndpoint);
+      el("accessDelivery").hidden = false;
+      el("reconnectPush").hidden = true;
+      setModalMessage("Browser alerts reconnected (" + result.maskedEndpoint + ").", "confirmed");
+    } catch {
+      if (!controller.signal.aborted) setModalMessage("Could not update your browser subscription. Try again.");
+    } finally {
+      if (!controller.signal.aborted) el("reconnectPush").disabled = false;
+    }
+  };
   async function check(attempt = 0) {
     el("retry").hidden = true;
-    set("message", "Checking your plan…");
+    setModalMessage("Checking your plan…", "pending");
     let result;
     try {
       const res = await fetch("/api/entitlement?" + query, {
@@ -1142,6 +1468,7 @@ function checkoutReturn() {
     }
     if (controller.signal.aborted) return;
     if (result.active && result.token) {
+      activeToken = result.token;
       const url = new URL("/checkout/success", location.origin);
       url.searchParams.set("token", result.token);
       set("title", "Access confirmed");
@@ -1151,16 +1478,31 @@ function checkoutReturn() {
           ? "Your winter pass is active through 30 April 2027."
           : "Your monthly plan is active.",
       );
+      if (result.maskedEndpoint) {
+        set("accessDelivery", "Delivery address: Browser push · " + result.maskedEndpoint);
+        el("accessDelivery").hidden = false;
+      } else {
+        el("accessDelivery").hidden = true;
+      }
+      el("reconnectPush").hidden = !result.pushGone;
+      el("sendTest").disabled = false;
       el("magic").href = url.href;
       el("accessUrl").value = url.href;
       el("accessUrl").onclick = () => el("accessUrl").select();
       el("confirmed").hidden = false;
-      set("message", "Notification delivery is not yet available.");
+      if (result.pushGone) {
+        setModalMessage("This browser subscription expired. Re-enable browser alerts to resume delivery.");
+      } else {
+        setModalMessage(
+          result.maskedEndpoint ? "Browser alerts are active for " + result.maskedEndpoint + "." : "",
+          "confirmed",
+        );
+      }
       return;
     }
     if (result.status === "pending") {
       set("title", "Awaiting payment confirmation");
-      set("message", "Keep this page to check again. You do not need to pay again.");
+      setModalMessage("Keep this page to check again. You do not need to pay again.", "pending");
       if (attempt < 5) {
         timer = setTimeout(() => check(attempt + 1), 2000);
         return;
@@ -1174,7 +1516,7 @@ function checkoutReturn() {
             ? "Winter pass expired"
             : "Access unavailable",
       );
-      set("message", "Check your link or contact support@clearsky-aurora.uk.");
+      setModalMessage("Check your link or contact support@clearsky-aurora.uk.");
     }
     el("retry").hidden = false;
   }

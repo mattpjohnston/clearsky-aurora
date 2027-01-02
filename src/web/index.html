@@ -42,38 +42,64 @@
     <p>We send postcodes and unlisted place names to Postcodes.io.</p>
     <div id="spots"></div>
   </div>
-  <form id="waitlist" hidden novalidate>
-    <p>Clear-sky alerts are not live yet. There is no charge to join the waitlist.</p>
+  <form id="payment" hidden novalidate>
+    <p>Get a browser alert when aurora probability, cloud opacity and astronomical darkness meet your limits.</p>
+    <fieldset>
+      <legend>Up to five saved pins</legend>
+      <div id="pins"></div>
+    </fieldset>
     <div class="field">
-      <label for="waitlistEmail">Email address</label>
-      <span id="waitlistHint" class="hint">We store your email only to notify you when clear-sky alerts launch.</span>
+      <label for="min">Minimum aurora probability (%)</label>
+      <input type="number" id="min" name="aurora" value="30" min="1" max="100" required inputmode="numeric" />
+    </div>
+    <div class="field">
+      <label for="max">Maximum cloud opacity (%)</label>
+      <input type="number" id="max" name="cloud" value="25" min="0" max="25" required inputmode="numeric" />
+    </div>
+    <div class="field">
+      <label for="deliveryAddress">Delivery address</label>
+      <span id="deliveryHint" class="hint">Alerts are delivered directly to this browser via Web Push.</span>
+      <button type="button" id="enablePush">Enable browser alerts</button>
       <input
-        id="waitlistEmail"
-        name="email"
-        type="email"
+        id="deliveryAddress"
+        name="deliveryAddress"
+        type="text"
+        readonly
         required
-        maxlength="254"
-        autocomplete="email"
-        autocorrect="off"
-        autocapitalize="none"
-        spellcheck="false"
-        enterkeyhint="done"
-        placeholder="person@example.com"
-        aria-describedby="waitlistHint"
+        placeholder="Click Enable browser alerts to register this browser"
+        aria-describedby="deliveryHint deliveryStatus"
         aria-invalid="false"
       />
-      <p id="waitlistError" role="status"></p>
+      <p id="deliveryStatus" role="status"></p>
     </div>
-    <button type="submit" class="primary" id="joinWaitlist">Join free waitlist</button>
+    <div class="field">
+      <div class="plan-head">
+        <label for="plan">Plan</label>
+        <span id="planNote" class="test-note" hidden>Test checkout, no charge</span>
+      </div>
+      <select id="plan" name="plan">
+        <option value="season_pass">£9 winter pass to 30 April 2027</option>
+        <option value="monthly_alerts">£5 per month</option>
+      </select>
+    </div>
+    <p class="hint">
+      Checkout sends only your plan and an opaque setup reference to Stripe. Your browser subscription stays private on
+      ClearSky.
+    </p>
+    <button type="submit" class="primary" id="pay">Pay £9 for winter alerts</button>
   </form>
   <div id="access" hidden>
     <div id="confirmed" hidden>
       <p id="planStatus"></p>
+      <p id="accessDelivery" hidden></p>
+      <button type="button" class="primary" id="sendTest">Send test alert</button>
+      <button type="button" id="reconnectPush" hidden>Re-enable browser alerts</button>
       <p>Save this private link to reopen your plan. Anyone with the link can use it.</p>
       <a id="magic">Your access link</a>
-      <label>Private link<input id="accessUrl" readonly /></label>
+      <label for="accessUrl">Private link</label>
+      <input id="accessUrl" readonly />
     </div>
-    <button id="retry" hidden>Check again</button>
+    <button type="button" id="retry" hidden>Check again</button>
   </div>
   <div id="options" hidden>
     <label><input type="checkbox" id="aurora" checked />Aurora visibility</label

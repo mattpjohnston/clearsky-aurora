@@ -145,7 +145,7 @@ async function auditMarkers(page, label) {
   return audit;
 }
 
-await test("visitor P2 fixes hold across desktop and mobile without breaking cold #air, 48px targets, report URLs, or free Alerts", async (t) => {
+await test("visitor P2 fixes hold across desktop and mobile without breaking cold #air, 48px targets, report URLs, or Alerts", async (t) => {
   const server = await createServer({ server: { port, strictPort: true } });
   await server.listen();
   t.after(() => server.close());
@@ -426,12 +426,11 @@ await test("visitor P2 fixes hold across desktop and mobile without breaking col
       assert.ok(shown >= 11, `top-strip dropped pins at 3% map height must show markers (got ${shown}/12)`);
     }
 
-    // --- 6. Alerts waitlist stays free with no checkout ---
+    // --- 6. Alerts dialog opens paid Web Push setup cleanly ---
     await page.getByRole("button", { name: "Alerts", exact: true }).click();
-    await page.getByRole("heading", { name: "Alerts waitlist", exact: true }).waitFor();
-    const dialogText = await page.getByRole("dialog").innerText();
-    assert.match(dialogText, /not live yet.*no charge/is);
-    assert.doesNotMatch(dialogText, /checkout|continue to pay|stripe|£\s*\d+/i);
+    await page.getByRole("heading", { name: "Clear-sky alerts", exact: true }).waitFor();
+    assert.ok(await page.locator("#deliveryAddress").isVisible());
+    assert.ok(await page.locator("#enablePush").isVisible());
     await page.keyboard.press("Escape");
 
     assert.deepEqual(errors, [], `${viewport.name}: unexpected page errors`);
