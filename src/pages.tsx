@@ -14,9 +14,12 @@ import {
   stamp,
   read,
   cloudUpdates,
+  formatHour,
+  isIsoHour,
   linkedPlace,
   linkedHour,
   ukOutlook,
+  verdict,
 } from "./web/sky.js";
 import mapBody from "./web/index.html?raw";
 import css from "./web/style.css?raw";
@@ -180,8 +183,11 @@ const [beforeOutlook, afterOutlook] = mapBody.split("<!-- outlook -->");
 function home(data: Snapshot | undefined, place: Location | undefined, params: URLSearchParams) {
   const best = data && ukOutlook(data);
   const pin = place ?? best?.location;
-  const hour = linkedHour(params, data?.start ?? Math.floor(Date.now() / H) * H) ?? 0;
+  const parsedHour = linkedHour(params, data?.start ?? Math.floor(Date.now() / H) * H);
+  const selectedHour = parsedHour != null && (params.get("hour") ?? "").trim() !== "";
+  const hour = parsedHour ?? 0;
   const row = data && pin && read(data, pin.lat, pin.lon, hour, false);
+  const isoHour = isIsoHour(params.get("hour"));
   const local = data && place && placeOutlook(data, place);
   const status = data && freshness(data, Date.now(), data.windObserved ?? Infinity);
   const kp = data && Number(data.kp.toFixed(1));
@@ -244,7 +250,14 @@ function home(data: Snapshot | undefined, place: Location | undefined, params: U
               )}
             </div>
             <div class="actions">
-              <a id="localReport" href={place && "/tonight/" + place.slug} hidden={!place}>
+              <a
+                id="localReport"
+                href={
+                  place &&
+                  "/tonight/" + place.slug + (selectedHour && row ? "?hour=" + formatHour(row.time, isoHour) : "")
+                }
+                hidden={!place}
+              >
                 Full report
               </a>
               <button inert id="save" data-icon="pin">
@@ -455,27 +468,33 @@ function sources(data: Snapshot, pin: Location) {
   };
 }
 const pct = (x: number) => Math.round(x) + "%";
-function report(data: Snapshot, place: Location | undefined, name: string | undefined) {
+function report(data: Snapshot, place: Location | undefined, name: string | undefined, params: URLSearchParams) {
   if (data.mode !== "live" || !data.field || !data.places.length) return;
   const start = data.start;
+  const parsedHour = linkedHour(params, start);
+  const selectedHour = parsedHour != null && (params.get("hour") ?? "").trim() !== "";
+  const isoHour = isIsoHour(params.get("hour"));
+  const hour = parsedHour ?? 0;
   const { hours, noon } = nightPeriod(start);
   const result = place ? placeOutlook(data, place) : ukOutlook(data);
   const pin = result.location;
-  const now = read(data, pin.lat, pin.lon, 0, false);
+  const now = read(data, pin.lat, pin.lon, hour, false);
   const rows = Array.from({ length: hours }, (_, i) => read(data, pin.lat, pin.lon, i, false)).filter(
     (row) => row.time >= noon && row.dark > 0,
   );
   const dark = result.night;
   const status = freshness(data, Date.now(), data.windObserved ?? Infinity);
   const feeds = sources(data, pin);
-  const answer = result.summary ? result.label + "." : result.label;
+  const answerLabel = place && selectedHour ? (now.dark < 1 ? "Not fully dark" : verdict(now)) : result.label;
+  const answer = result.summary ? result.label + "." : answerLabel;
   const validity = Number.isFinite(feeds.valid)
     ? "valid for " + stamp(feeds.valid)
     : "from the latest reading. The forecast time is unavailable";
   const detail =
     result.summary != null
       ? " " + result.summary
-      : ` ${place?.slug === "isle-of-skye" ? "on" : "in"} ${name} on ${date(start)} ${new Date(start).getUTCFullYear()}. Cloud opacity is ${pct(now.cloud)} at ${time(start)}. NOAA’s ${pct(now.aurora)} aurora forecast is ${validity}. The cloud and darkness outlook assumes unchanged aurora activity.`;
+      : ` ${place?.slug === "isle-of-skye" ? "on" : "in"} ${name} on ${date(now.time)} ${new Date(now.time).getUTCFullYear()}. Cloud opacity is ${pct(now.cloud)} at ${time(now.time)}. NOAA’s ${pct(now.aurora)} aurora forecast is ${validity}. The cloud and darkness outlook assumes unchanged aurora activity.`;
+  const mapHour = selectedHour ? now.time : result.clear?.time;
   const measurements = [
     { name: "Aurora probability", value: Math.round(now.aurora), unitText: "%", description: pin.name },
     { name: "Cloud opacity", value: Math.round(now.cloud), unitText: "%", description: pin.name },
@@ -499,20 +518,23 @@ function report(data: Snapshot, place: Location | undefined, name: string | unde
         <span>{detail}</span>
       </p>
       <p class={status.stale ? "late" : ""}>{status.label}</p>
-      {place && result.clear && (
+      {place && result.clear && !selectedHour && (
         <p>
           {result.title} in {name ?? pin.name} at{" "}
           <time datetime={iso(result.clear.time)}>{stamp(result.clear.time)}</time> with {pct(result.clear.cloud)} cloud
           opacity.
         </p>
       )}
-      <a class="map-link" href={"/?spot=" + pin.slug + (result.clear ? "&hour=" + result.clear.time : "")}>
+      <a
+        class="map-link"
+        href={"/?spot=" + pin.slug + (mapHour != null ? "&hour=" + formatHour(mapHour, selectedHour && isoHour) : "")}
+      >
         Open {pin.name} on the map
       </a>
       <section>
         <h2>{pin.name} readings</h2>
         <p>
-          Cloud and moon for <time datetime={iso(start)}>{stamp(start)}</time>.
+          Cloud and moon for <time datetime={iso(now.time)}>{stamp(now.time)}</time>.
         </p>
         <dl>
           {measurements.map(({ name, value, unitText }) => (
@@ -575,7 +597,7 @@ function report(data: Snapshot, place: Location | undefined, name: string | unde
   );
   return { pin, description: answer + detail, body, dataset, sources: feeds.body };
 }
-function documentPage(path: string, data: Snapshot, place: Location | undefined) {
+function documentPage(path: string, data: Snapshot, place: Location | undefined, params: URLSearchParams) {
   const name =
     place && ["lake-district", "isle-of-skye", "cairngorms", "brecon-beacons"].includes(place.slug)
       ? "the " + place.name
@@ -583,7 +605,7 @@ function documentPage(path: string, data: Snapshot, place: Location | undefined)
   const title = name
     ? "Can I see the Northern Lights from " + name + " tonight?"
     : "Can you see the aurora in the UK tonight?";
-  const outlook = report(data, place, name);
+  const outlook = report(data, place, name, params);
   const unavailable = "Live readings are unavailable. Check again shortly.";
   const pin = place ?? outlook?.pin;
   const map = pin ? "/?spot=" + pin.slug : "/";
@@ -690,5 +712,5 @@ export async function publicPage(
       "application/xml",
     );
   }
-  return response(await documentPage(path, data, place));
+  return response(await documentPage(path, data, place, url.searchParams));
 }
