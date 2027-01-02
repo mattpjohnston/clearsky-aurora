@@ -1,6 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import worker from "../.cloudflare/output/v1/workers/default/bundle/index.js";
+import worker, { dispatchAlerts } from "../.cloudflare/output/v1/workers/default/bundle/index.js";
+import {
+  DEFAULT_VAPID_SUBJECT,
+  createVapidJwt,
+  decodeBase64Url,
+  encodeBase64Url,
+  encryptWebPush,
+  isAllowedPushEndpoint,
+  maskPushEndpoint,
+  resolveVapidConfig,
+  sendWebPush,
+} from "../src/push.ts";
 
 await test("GET / returns 200 HTML", async () => {
   const res = await worker.fetch(new Request("https://clearsky-aurora.matthewjohnston89.workers.dev/"), {});
@@ -25,17 +36,17 @@ await test("GET /health returns ok JSON", async () => {
 });
 
 import * as fc from "fast-check";
-import { read, tonight, effectiveCloud, outlook, linkedHour, H } from "../src/web/sky.js";
+import { read, sun, tonight, effectiveCloud, outlook, linkedHour, H } from "../src/web/sky.js";
 const origin = "https://example.test";
 const get = (path, env = {}) => worker.fetch(new Request(origin + path), env);
-const post = (body, key, env = {}) =>
+const post = (body, env = {}, path = "/api/checkout", headers = {}) =>
   worker.fetch(
-    new Request(origin + "/api/checkout", {
+    new Request(origin + path, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+      headers: { "Content-Type": "application/json", ...headers },
+      body: typeof body === "string" ? body : JSON.stringify(body),
     }),
-    { STRIPE_TEST_SECRET_KEY: key, ...env },
+    env,
   );
 await test("the map and checkout returns serve working entry points", async () => {
   for (const path of ["/", "/checkout/cancel", "/checkout/success"]) {
@@ -45,12 +56,11 @@ await test("the map and checkout returns serve working entry points", async () =
     assert.doesNotMatch(page, /cloud cover/i);
     assert.match(page, /Cloud opacity/);
     assert.match(page, /estimate cloud opacity between forecast sites/);
-    assert.match(page, /id="waitlist"/);
-    assert.match(page, /not live yet/i);
-    assert.match(page, /no charge/i);
-    assert.match(page, /store your email only to notify you when clear-sky alerts launch/i);
-    assert.doesNotMatch(page, /capshock/i);
-    assert.doesNotMatch(page, /id="payment"|id="pay"|Continue to pay/);
+    assert.match(page, /id="payment"/);
+    assert.match(page, /id="deliveryAddress"/);
+    assert.match(page, /id="enablePush"/);
+    assert.match(page, /id="sendTest"/);
+    assert.doesNotMatch(page, /id="waitlist"|\/api\/waitlist|capshock/i);
     assert.doesNotMatch(page, /id="alerts"[^>]*class="[^"]*\bprimary\b/);
   }
   for (const path of ["/app.js", "/map.js", "/sky.js", "/destination.js", "/style.css", "/coast.json"]) {
@@ -58,6 +68,13 @@ await test("the map and checkout returns serve working entry points", async () =
     assert.equal(res.status, 200);
     assert.doesNotMatch(await res.text(), /\b(?:PHOTO|MONO|SANS|RELIEF)\b/);
   }
+  const sw = await get("/sw.js");
+  assert.equal(sw.status, 200);
+  assert.equal(sw.headers.get("content-type"), "text/javascript; charset=utf-8");
+  assert.equal(sw.headers.get("cache-control"), "no-cache");
+  const swText = await sw.text();
+  assert.match(swText, /showNotification/);
+  assert.match(swText, /notificationclick/);
   assert.equal((await get("/missing")).status, 404);
 });
 await test("unreachable upstreams give deterministic, visibly marked demo readings", async (t) => {
@@ -238,143 +255,356 @@ await test("scheduled ingestion archives quarter-hour snapshots, retains hourly 
   await run();
   assert.deepEqual(await history(), frames, "a feed outage must leave a gap");
 });
-const alertSettings = {
-  plan: "season_pass",
-  pins: ["57,-3"],
-  channel: "Email",
-  destination: "person@example.test",
-};
-await test("invalid plans, coordinates, thresholds and invalid configuration never reach Stripe", async (t) => {
-  t.mock.method(Date, "now", () => start);
-  const network = t.mock.method(globalThis, "fetch", async () => {
-    throw Error();
-  });
-  for (const fields of [
-    { plan: "other" },
-    { cloud: 26 },
-    { aurora: 101 },
-    { pins: ["95,3"] },
-    { pins: Array(6).fill("57,-3") },
-    { pins: [] },
-    { channel: "other" },
-    { destination: undefined },
-    { destination: "person" },
-    { channel: "Pushover", destination: "short" },
-    { channel: "Telegram", destination: "username" },
-    { channel: "Webhook", destination: "http://example.test/hook" },
-    { channel: "Webhook", destination: "https://user:password@example.test/hook" },
-    { channel: "Webhook", destination: "https://example.test/" + "x".repeat(500) },
-  ]) {
-    assert.equal((await post({ ...alertSettings, ...fields }, "sk_test_" + crypto.randomUUID())).status, 400);
-  }
-  for (const key of [undefined, "not-test", "sk_test_", "rk_test_", "sk_live_" + crypto.randomUUID()])
-    assert.equal((await post(alertSettings, key)).status, 503);
-  assert.equal(network.mock.callCount(), 0);
-});
-await test("checkout fixes GBP prices and rejects unsafe redirects and Stripe errors", async (t) => {
-  t.mock.method(Date, "now", () => start);
-  const key = "sk_test_" + crypto.randomUUID();
-  const calls = [];
-  const url = "https://checkout.stripe.com/test";
-  const responses = [
-    Response.json({ url, livemode: false }),
-    Response.json({ url, livemode: false }),
-    Response.json({ url, livemode: true }),
-    Response.json({ url: origin, livemode: false }),
-    new Response("private failure", { status: 500 }),
-  ];
-  t.mock.method(globalThis, "fetch", async (u, options) => {
-    calls.push([u, options.body]);
-    return responses.shift();
-  });
-  for (const [plan, amount, mode] of [
-    ["season_pass", "900", "payment"],
-    ["monthly_alerts", "500", "subscription"],
-  ]) {
-    const result = await post({ ...alertSettings, plan, amount: 1 }, key);
-    assert.deepEqual(await result.json(), { url });
-    const [endpoint, body] = calls.at(-1);
-    assert.equal(endpoint, "https://api.stripe.com/v1/checkout/sessions");
-    assert.equal(body.get("line_items[0][price_data][unit_amount]"), amount);
-    assert.equal(body.get("line_items[0][price_data][currency]"), "gbp");
-    assert.equal(body.get("line_items[0][price_data][recurring][interval]"), mode === "subscription" ? "month" : null);
-    assert.equal(body.get("mode"), mode);
-    assert.equal(body.get("success_url"), origin + "/checkout/success?session_id={CHECKOUT_SESSION_ID}");
-    assert.equal(body.get("cancel_url"), origin + "/checkout/cancel");
-  }
-  for (let i = 0; i < 3; i++) {
-    const response = await post(alertSettings, key);
-    assert.equal(response.status, 502);
-    assert.doesNotMatch(await response.text(), /private failure/);
-  }
-});
+import { createECDH, createHmac } from "node:crypto";
 
-await test("checkout attaches valid destinations for every alert channel", async (t) => {
-  t.mock.method(Date, "now", () => start);
-  const calls = [];
-  t.mock.method(globalThis, "fetch", async (_, options) => {
-    calls.push(options.body);
-    return Response.json({ url: "https://checkout.stripe.com/test", livemode: false });
-  });
-  for (const [channel, destination] of [
-    ["Email", "person+sky@example.test"],
-    ["Pushover", "x".repeat(30)],
-    ["Telegram", "@clear_skies"],
-    ["Webhook", "https://example.test/hook"],
-  ]) {
-    const key = "sk_test_" + crypto.randomUUID();
-    const response = await post({ ...alertSettings, channel, destination: " " + destination + " " }, key);
-    assert.equal(response.status, 200);
-    assert.equal(calls.at(-1).get("metadata[channel]"), channel);
-    assert.equal(calls.at(-1).get("metadata[destination]"), destination);
-  }
-});
+async function makeVapidFixture() {
+  const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+  const publicKeyBytes = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
+  const pkcs8Bytes = new Uint8Array(await crypto.subtle.exportKey("pkcs8", pair.privateKey));
+  const jwk = await crypto.subtle.exportKey("jwk", pair.privateKey);
+  return {
+    pair,
+    publicKey: encodeBase64Url(publicKeyBytes),
+    pkcs8PrivateKey: encodeBase64Url(pkcs8Bytes),
+    jwkJson: JSON.stringify(jwk),
+    jwkBase64Url: encodeBase64Url(new TextEncoder().encode(JSON.stringify(jwk))),
+    rawScalarPrivateKey: jwk.d,
+  };
+}
 
-await test("both Stripe key types select the configured mode and live checkout needs fulfilment", async (t) => {
-  t.mock.method(Date, "now", () => start);
-  let expected;
-  const network = t.mock.method(globalThis, "fetch", async (_, options) => {
-    assert.equal(options.headers.Authorization, "Bearer " + expected);
-    return Response.json({ url: "https://checkout.stripe.com/session", livemode: expected.includes("_live_") });
-  });
-  for (const prefix of ["sk_live_", "rk_live_", "sk_test_", "rk_test_"]) {
-    expected = prefix + crypto.randomUUID();
-    const env = { STRIPE_SECRET_KEY: expected, SKY: {}, STRIPE_WEBHOOK_SECRET: crypto.randomUUID() };
-    assert.equal((await post(alertSettings, "invalid", env)).status, 200);
-    if (prefix.includes("_live_")) assert.equal((await post(alertSettings, expected)).status, 503);
-  }
-  assert.equal(network.mock.callCount(), 4);
-});
-
-import { createHmac } from "node:crypto";
-function payments() {
-  const store = new Map();
-  const env = {
-    STRIPE_SECRET_KEY: "rk_live_" + crypto.randomUUID(),
-    STRIPE_WEBHOOK_SECRET: crypto.randomUUID(),
-    SKY: {
-      async get(key) {
-        const entry = store.get(key);
-        return entry && { etag: entry.etag, json: async () => JSON.parse(entry.value) };
-      },
-      async head(key) {
-        return store.get(key);
-      },
-      async put(key, value, { onlyIf } = {}) {
-        const old = store.get(key);
-        if (
-          (onlyIf instanceof Headers && onlyIf.get("if-none-match") === "*" && old) ||
-          (onlyIf?.etagMatches && old?.etag !== onlyIf.etagMatches)
-        )
-          return null;
-        const entry = { etag: crypto.randomUUID(), value };
-        store.set(key, entry);
-        return entry;
+async function makePushSubscriber(endpoint = "https://fcm.googleapis.com/fcm/send/subscriber-4f8a") {
+  const pair = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+  const publicKeyBytes = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
+  const authBytes = crypto.getRandomValues(new Uint8Array(16));
+  return {
+    pair,
+    publicKeyBytes,
+    authBytes,
+    subscription: {
+      endpoint,
+      keys: {
+        p256dh: encodeBase64Url(publicKeyBytes),
+        auth: encodeBase64Url(authBytes),
       },
     },
   };
-  const send = (type, object, { age = 0, bad = false, missing = false, livemode = true } = {}) => {
-    const body = JSON.stringify({ type, livemode, data: { object } }, null, 2);
+}
+
+async function decryptRfc8291(encryptedBytes, subscriber) {
+  const bytes = encryptedBytes instanceof Uint8Array ? encryptedBytes : new Uint8Array(encryptedBytes);
+  assert.ok(bytes.byteLength > 86, "encrypted payload must include 86-byte aes128gcm header");
+  const salt = bytes.slice(0, 16);
+  const rs = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(16, false);
+  assert.equal(rs, 4096);
+  const idlen = bytes[20];
+  assert.equal(idlen, 65);
+  const serverPublicKeyBytes = bytes.slice(21, 86);
+  assert.equal(serverPublicKeyBytes[0], 0x04);
+  const ciphertext = bytes.slice(86);
+
+  const serverPublicKey = await crypto.subtle.importKey(
+    "raw",
+    serverPublicKeyBytes,
+    { name: "ECDH", namedCurve: "P-256" },
+    false,
+    [],
+  );
+  const ecdhSecret = new Uint8Array(
+    await crypto.subtle.deriveBits({ name: "ECDH", public: serverPublicKey }, subscriber.pair.privateKey, 256),
+  );
+  const enc = new TextEncoder();
+  const keyInfo = new Uint8Array(14 + 65 + 65);
+  keyInfo.set(enc.encode("WebPush: info\0"), 0);
+  keyInfo.set(subscriber.publicKeyBytes, 14);
+  keyInfo.set(serverPublicKeyBytes, 14 + 65);
+
+  const ecdhKey = await crypto.subtle.importKey("raw", ecdhSecret, "HKDF", false, ["deriveBits"]);
+  const ikm = new Uint8Array(
+    await crypto.subtle.deriveBits(
+      { name: "HKDF", hash: "SHA-256", salt: subscriber.authBytes, info: keyInfo },
+      ecdhKey,
+      256,
+    ),
+  );
+  const ikmKey = await crypto.subtle.importKey("raw", ikm, "HKDF", false, ["deriveBits"]);
+  const cekBits = await crypto.subtle.deriveBits(
+    { name: "HKDF", hash: "SHA-256", salt, info: enc.encode("Content-Encoding: aes128gcm\0") },
+    ikmKey,
+    128,
+  );
+  const nonceBits = await crypto.subtle.deriveBits(
+    { name: "HKDF", hash: "SHA-256", salt, info: enc.encode("Content-Encoding: nonce\0") },
+    ikmKey,
+    96,
+  );
+  const aesKey = await crypto.subtle.importKey("raw", cekBits, "AES-GCM", false, ["decrypt"]);
+  const plainWithPad = new Uint8Array(
+    await crypto.subtle.decrypt({ name: "AES-GCM", iv: nonceBits, tagLength: 128 }, aesKey, ciphertext),
+  );
+  // Strip trailing 0x00 padding then verify final record delimiter 0x02.
+  let end = plainWithPad.length - 1;
+  while (end >= 0 && plainWithPad[end] === 0x00) end--;
+  assert.equal(plainWithPad[end], 0x02, "RFC 8188 final record delimiter must be 0x02");
+  return JSON.parse(new TextDecoder().decode(plainWithPad.slice(0, end)));
+}
+
+async function verifyVapidAuthorization(authHeader, expectedOrigin, expectedSubject, vapidFixture, nowMs) {
+  const match = /^vapid t=([^,]+), k=([A-Za-z0-9_-]+)$/.exec(authHeader ?? "");
+  assert.ok(match, "Authorization header must follow RFC 8292 vapid scheme: " + authHeader);
+  const [, jwt, keyParam] = match;
+  assert.equal(keyParam, vapidFixture.publicKey);
+  const parts = jwt.split(".");
+  assert.equal(parts.length, 3);
+  const header = JSON.parse(new TextDecoder().decode(decodeBase64Url(parts[0])));
+  const claims = JSON.parse(new TextDecoder().decode(decodeBase64Url(parts[1])));
+  const sigBytes = decodeBase64Url(parts[2]);
+  assert.deepEqual(header, { typ: "JWT", alg: "ES256" });
+  assert.equal(claims.aud, expectedOrigin);
+  assert.equal(claims.sub, expectedSubject);
+  assert.equal(claims.exp - Math.floor(nowMs / 1000), 43200);
+  assert.equal(sigBytes.byteLength, 64);
+  const verified = await crypto.subtle.verify(
+    { name: "ECDSA", hash: "SHA-256" },
+    vapidFixture.pair.publicKey,
+    sigBytes,
+    new TextEncoder().encode(parts[0] + "." + parts[1]),
+  );
+  assert.equal(verified, true, "VAPID ES256 JWT signature must verify with VAPID public key");
+}
+
+function makeMemoryR2(pageSize = 100) {
+  const store = new Map();
+  let listCalls = 0;
+  const bucket = {
+    async get(key) {
+      const entry = store.get(key);
+      return entry
+        ? {
+            etag: entry.etag,
+            uploaded: entry.uploaded ?? new Date(Date.now()),
+            customMetadata: entry.customMetadata,
+            body: entry.value,
+            json: async () => JSON.parse(entry.value),
+          }
+        : null;
+    },
+    async head(key) {
+      const entry = store.get(key);
+      return entry ? { etag: entry.etag } : null;
+    },
+    async put(key, value, options = {}) {
+      const old = store.get(key);
+      const { onlyIf } = options;
+      if (
+        (onlyIf instanceof Headers && onlyIf.get("if-none-match") === "*" && old) ||
+        (onlyIf?.etagMatches && old?.etag !== onlyIf.etagMatches)
+      )
+        return null;
+      const entry = {
+        etag: crypto.randomUUID(),
+        value,
+        uploaded: new Date(Date.now()),
+        customMetadata: options.customMetadata,
+        httpMetadata: options.httpMetadata,
+      };
+      store.set(key, entry);
+      return entry;
+    },
+    async delete(key) {
+      store.delete(key);
+    },
+    async list({ prefix = "", cursor } = {}) {
+      listCalls++;
+      const matching = [...store.keys()].filter((k) => k.startsWith(prefix)).sort((a, b) => a.localeCompare(b));
+      const offset = cursor ? Number(cursor) : 0;
+      const slice = matching.slice(offset, offset + pageSize);
+      const nextOffset = offset + slice.length;
+      const truncated = nextOffset < matching.length;
+      return {
+        objects: slice.map((key) => ({ key })),
+        truncated,
+        cursor: truncated ? String(nextOffset) : undefined,
+      };
+    },
+  };
+  return { bucket, store, getListCalls: () => listCalls };
+}
+
+await test("RFC 8291 aes128gcm encryption roundtrip, RFC 8292 VAPID ES256 JWT verification, and key formats", async () => {
+  const vapidFixture = await makeVapidFixture();
+  const otherVapid = await makeVapidFixture();
+  const subscriber = await makePushSubscriber();
+
+  // All supported private key formats import cleanly; mismatched keypair is rejected.
+  for (const privateKey of [
+    vapidFixture.pkcs8PrivateKey,
+    vapidFixture.jwkJson,
+    vapidFixture.jwkBase64Url,
+    vapidFixture.rawScalarPrivateKey,
+  ]) {
+    const resolved = await resolveVapidConfig({
+      VAPID_PUBLIC_KEY: vapidFixture.publicKey,
+      VAPID_PRIVATE_KEY: privateKey,
+    });
+    assert.ok(resolved, "valid VAPID private key format must resolve");
+    assert.equal(resolved.config.subject, DEFAULT_VAPID_SUBJECT);
+  }
+  assert.equal(
+    await resolveVapidConfig({
+      VAPID_PUBLIC_KEY: vapidFixture.publicKey,
+      VAPID_PRIVATE_KEY: otherVapid.pkcs8PrivateKey,
+    }),
+    null,
+    "mismatched VAPID public/private keypair must be rejected",
+  );
+
+  // Raw 32-byte P-256 private scalar starting with 0x7b ('{') must NOT be misclassified as JWK JSON.
+  const scalar0x7b = new Uint8Array(32);
+  scalar0x7b[0] = 0x7b;
+  for (let i = 1; i < 32; i++) scalar0x7b[i] = i + 1;
+  const ecdh0x7b = createECDH("prime256v1");
+  ecdh0x7b.setPrivateKey(scalar0x7b);
+  const pub0x7bBytes = new Uint8Array(ecdh0x7b.getPublicKey());
+  assert.equal(pub0x7bBytes.byteLength, 65);
+  assert.equal(pub0x7bBytes[0], 0x04);
+  const resolved0x7b = await resolveVapidConfig({
+    VAPID_PUBLIC_KEY: encodeBase64Url(pub0x7bBytes),
+    VAPID_PRIVATE_KEY: encodeBase64Url(scalar0x7b),
+  });
+  assert.ok(resolved0x7b, "32-byte raw VAPID scalar starting with 0x7b must resolve cleanly");
+  const verify0x7bKey = await crypto.subtle.importKey(
+    "raw",
+    pub0x7bBytes,
+    { name: "ECDSA", namedCurve: "P-256" },
+    false,
+    ["verify"],
+  );
+  const jwt0x7b = await createVapidJwt(
+    "https://fcm.googleapis.com",
+    DEFAULT_VAPID_SUBJECT,
+    resolved0x7b.signingKey,
+    start,
+  );
+  await verifyVapidAuthorization(
+    `vapid t=${jwt0x7b}, k=${encodeBase64Url(pub0x7bBytes)}`,
+    "https://fcm.googleapis.com",
+    DEFAULT_VAPID_SUBJECT,
+    { publicKey: encodeBase64Url(pub0x7bBytes), pair: { publicKey: verify0x7bKey } },
+    start,
+  );
+
+  // Direct RFC 8291 roundtrip
+  const payload = {
+    title: "Clear-sky aurora alert: Cairngorms",
+    body: "52% aurora, 10% cloud, dark sky now.",
+    tag: "clearsky-57.07,-3.66",
+    url: "/?spot=cairngorms",
+  };
+  const encrypted = await encryptWebPush(payload, subscriber.subscription);
+  assert.deepEqual(await decryptRfc8291(encrypted, subscriber), payload);
+
+  // Direct RFC 8292 JWT verification + sendWebPush transport headers & wire decryption
+  const resolved = await resolveVapidConfig({
+    VAPID_PUBLIC_KEY: vapidFixture.publicKey,
+    VAPID_PRIVATE_KEY: vapidFixture.pkcs8PrivateKey,
+    VAPID_SUBJECT: "mailto:alerts@clearsky-aurora.uk",
+  });
+  const directJwt = await createVapidJwt(
+    "https://fcm.googleapis.com",
+    "mailto:alerts@clearsky-aurora.uk",
+    resolved.signingKey,
+    start,
+  );
+  await verifyVapidAuthorization(
+    `vapid t=${directJwt}, k=${vapidFixture.publicKey}`,
+    "https://fcm.googleapis.com",
+    "mailto:alerts@clearsky-aurora.uk",
+    vapidFixture,
+    start,
+  );
+
+  const wireCalls = [];
+  const sendRes = await sendWebPush(subscriber.subscription, payload, resolved, {
+    now: start,
+    fetcher: async (url, init) => {
+      wireCalls.push({ url, init });
+      return new Response(null, { status: 201 });
+    },
+  });
+  assert.deepEqual(sendRes, { ok: true, status: 201, gone: false, retryable: false });
+  assert.equal(wireCalls.length, 1);
+  assert.equal(wireCalls[0].url, subscriber.subscription.endpoint);
+  assert.equal(wireCalls[0].init.method, "POST");
+  assert.equal(wireCalls[0].init.redirect, "error");
+  assert.equal(wireCalls[0].init.headers["Content-Encoding"], "aes128gcm");
+  assert.equal(wireCalls[0].init.headers["Content-Type"], "application/octet-stream");
+  assert.equal(wireCalls[0].init.headers["TTL"], "3600");
+  await verifyVapidAuthorization(
+    wireCalls[0].init.headers["Authorization"],
+    "https://fcm.googleapis.com",
+    "mailto:alerts@clearsky-aurora.uk",
+    vapidFixture,
+    start,
+  );
+  assert.deepEqual(await decryptRfc8291(wireCalls[0].init.body, subscriber), payload);
+  assert.equal(maskPushEndpoint(subscriber.subscription.endpoint), "fcm.googleapis.com (…4f8a)");
+
+  // Strict push origin allowlist blocks SSRF targets and accepts official browser push services.
+  for (const good of [
+    "https://fcm.googleapis.com/fcm/send/abc1234",
+    "https://updates.push.services.mozilla.com/wpush/v2/abc1234",
+    "https://push.services.mozilla.com/wpush/v2/abc1234",
+    "https://web.push.apple.com/QAbc1234",
+    "https://wns2-par02p.notify.windows.com/w/?token=abc1234",
+  ]) {
+    assert.ok(isAllowedPushEndpoint(good), "official push host must be allowed: " + good);
+  }
+  for (const bad of [
+    "https://evil.example/push",
+    "https://127.0.0.1/push",
+    "https://169.254.169.254/latest/meta-data",
+    "https://10.0.0.1/push",
+    "https://[::1]/push",
+    "http://fcm.googleapis.com/fcm/send/abc",
+    "https://user:pass@fcm.googleapis.com/fcm/send/abc",
+    "https://fcm.googleapis.com:8443/fcm/send/abc",
+    "https://evilpush.apple.com/abc",
+    "https://fcm.googleapis.com./fcm/send/abc",
+    "https://fcm.googleapis.com/" + "a".repeat(500),
+  ]) {
+    assert.equal(isAllowedPushEndpoint(bad), null, "unsafe push host must be rejected: " + bad);
+  }
+  // sendWebPush refuses non-allowlisted endpoint without hitting network.
+  let blockedFetches = 0;
+  const ssrfRes = await sendWebPush(
+    { ...subscriber.subscription, endpoint: "https://169.254.169.254/latest/meta-data" },
+    payload,
+    resolved,
+    {
+      fetcher: async () => {
+        blockedFetches++;
+        return new Response(null, { status: 200 });
+      },
+    },
+  );
+  assert.equal(ssrfRes.ok, false);
+  assert.equal(blockedFetches, 0);
+});
+
+async function payments(extraEnv = {}) {
+  const vapid = await makeVapidFixture();
+  const { bucket, store, getListCalls } = makeMemoryR2(2);
+  const env = {
+    STRIPE_TEST_SECRET_KEY: "sk_test_" + crypto.randomUUID(),
+    STRIPE_WEBHOOK_SECRET: crypto.randomUUID(),
+    VAPID_PUBLIC_KEY: vapid.publicKey,
+    VAPID_PRIVATE_KEY: vapid.pkcs8PrivateKey,
+    SKY: bucket,
+    ...extraEnv,
+  };
+  const send = (type, object, { id, age = 0, bad = false, missing = false, livemode = false } = {}) => {
+    const eventId = id ?? "evt_" + crypto.randomUUID().replaceAll("-", "");
+    const body = JSON.stringify({ id: eventId, type, livemode, data: { object } }, null, 2);
     const timestamp = Math.floor(Date.now() / 1000) - age;
     const signature = createHmac("sha256", env.STRIPE_WEBHOOK_SECRET)
       .update(timestamp + "." + body)
@@ -394,112 +624,1496 @@ function payments() {
     assert.ok(!("settings" in value));
     return value;
   };
-  return { env, store, send, lookup };
+  const register = async (subscriber, { pins = ["57.07,-3.66"], aurora = 30, cloud = 25 } = {}) => {
+    const res = await post(
+      { subscription: subscriber.subscription, pins, aurora, cloud },
+      env,
+      "/api/alerts/register-push",
+    );
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.ok(!JSON.stringify(data).includes(subscriber.subscription.endpoint));
+    return data;
+  };
+  return { env, store, vapid, send, lookup, register, getListCalls };
 }
-const completed = "checkout.session.completed";
-const delayed = "checkout.session.async_payment_succeeded";
-const deleted = "customer.subscription.deleted";
-const paid = {
-  id: "cs_live_season",
-  metadata: { plan: "season_pass" },
-  currency: "gbp",
-  amount_total: 900,
-  mode: "payment",
-  payment_status: "paid",
-};
-const monthly = {
-  ...paid,
-  id: "cs_live_monthly",
-  metadata: { plan: "monthly_alerts" },
-  amount_total: 500,
-  mode: "subscription",
-  subscription: "sub_monthly",
-};
-await test("unsigned, altered, stale, future and wrong-mode events grant nothing", async (t) => {
+
+await test("honest readiness gate, SSRF, out-of-grid pins, legacy channels, same-origin and rate limits", async (t) => {
   t.mock.method(Date, "now", () => start);
-  const { send, store, env } = payments();
-  for (const options of [{ missing: true }, { bad: true }, { age: 301 }, { age: -301 }, { livemode: false }])
-    assert.equal((await send(completed, paid, options)).status, 400);
-  for (const override of [
-    { payment_status: "unpaid" },
-    { amount_total: 1 },
-    { currency: "usd" },
-    { mode: "subscription" },
-    { metadata: { plan: "other" } },
-  ])
-    assert.equal((await send(completed, { ...paid, ...override })).status, 200);
-  assert.equal(store.size, 0);
-  delete env.SKY;
-  assert.equal((await send(completed, paid)).status, 503);
-  delete env.STRIPE_WEBHOOK_SECRET;
+  const network = t.mock.method(globalThis, "fetch", async () => {
+    throw Error("must not call Stripe or push service");
+  });
+  const { env, register } = await payments();
+  const sub = await makePushSubscriber();
+  const { setupId } = await register(sub);
+
+  // Readiness config returns public VAPID key only, never private key.
+  const cfgRes = await get("/api/alerts/config", env);
+  assert.equal(cfgRes.status, 200);
+  assert.match(cfgRes.headers.get("cache-control"), /no-store/);
+  const cfg = await cfgRes.json();
+  assert.deepEqual(cfg, { mode: "test", ready: true, vapidPublicKey: env.VAPID_PUBLIC_KEY });
+  assert.ok(!JSON.stringify(cfg).includes(env.VAPID_PRIVATE_KEY));
+
+  // Missing ANY required piece refuses checkout with 503 in BOTH test mode AND live mode!
+  for (const omit of [
+    "VAPID_PUBLIC_KEY",
+    "VAPID_PRIVATE_KEY",
+    "SKY",
+    "STRIPE_WEBHOOK_SECRET",
+    "STRIPE_TEST_SECRET_KEY",
+  ]) {
+    const broken = { ...env };
+    delete broken[omit];
+    const brokenCfg = await (await get("/api/alerts/config", broken)).json();
+    assert.equal(brokenCfg.ready, false, "config.ready must be false when missing " + omit);
+    assert.equal(brokenCfg.vapidPublicKey, null);
+    assert.equal(
+      (await post({ plan: "season_pass", setupId }, broken)).status,
+      503,
+      "test checkout must return 503 when missing " + omit,
+    );
+  }
+  const liveEnv = { ...env, STRIPE_SECRET_KEY: "sk_live_" + crypto.randomUUID() };
+  delete liveEnv.STRIPE_TEST_SECRET_KEY;
+  assert.equal((await (await get("/api/alerts/config", liveEnv)).json()).mode, "live");
+  for (const omit of ["VAPID_PUBLIC_KEY", "VAPID_PRIVATE_KEY", "SKY", "STRIPE_WEBHOOK_SECRET"]) {
+    const brokenLive = { ...liveEnv };
+    delete brokenLive[omit];
+    assert.equal((await (await get("/api/alerts/config", brokenLive)).json()).ready, false);
+    assert.equal(
+      (await post({ plan: "season_pass", setupId }, brokenLive)).status,
+      503,
+      "live checkout must return 503 when missing " + omit,
+    );
+  }
+  // Live STRIPE_SECRET_KEY works on clearsky-aurora.matthewjohnston89.workers.dev (solo AND when STRIPE_TEST_SECRET_KEY is also set).
+  const workersDevLiveConfig = await worker.fetch(
+    new Request("https://clearsky-aurora.matthewjohnston89.workers.dev/api/alerts/config"),
+    liveEnv,
+  );
+  assert.deepEqual(await workersDevLiveConfig.json(), {
+    mode: "live",
+    ready: true,
+    vapidPublicKey: env.VAPID_PUBLIC_KEY,
+  });
+  const bothKeysEnv = { ...env, STRIPE_SECRET_KEY: "sk_live_" + crypto.randomUUID() };
+  assert.deepEqual(
+    await (
+      await worker.fetch(
+        new Request("https://clearsky-aurora.matthewjohnston89.workers.dev/api/alerts/config"),
+        bothKeysEnv,
+      )
+    ).json(),
+    { mode: "live", ready: true, vapidPublicKey: env.VAPID_PUBLIC_KEY },
+  );
+  // Stale setup returns 409 when billing mode changed (test setup submitted to live env) or VAPID key rotated.
+  const modeMismatchRes = await post({ plan: "season_pass", setupId }, bothKeysEnv);
+  assert.equal(modeMismatchRes.status, 409);
+  assert.equal((await modeMismatchRes.json()).code, "setup_stale");
+  const rotatedVapid = await makeVapidFixture();
+  const rotatedEnv = {
+    ...env,
+    VAPID_PUBLIC_KEY: rotatedVapid.publicKey,
+    VAPID_PRIVATE_KEY: rotatedVapid.pkcs8PrivateKey,
+  };
+  const vapidMismatchRes = await post({ plan: "season_pass", setupId }, rotatedEnv);
+  assert.equal(vapidMismatchRes.status, 409);
+  assert.equal((await vapidMismatchRes.json()).code, "setup_stale");
+
+  // STRIPE_TEST_SECRET_KEY rejects non-test keys and invalid STRIPE_SECRET_KEY fails closed.
+  const badTestKeyEnv = { ...env, STRIPE_TEST_SECRET_KEY: "sk_live_" + crypto.randomUUID() };
+  assert.equal((await (await get("/api/alerts/config", badTestKeyEnv)).json()).ready, false);
+  assert.equal((await post({ plan: "season_pass", setupId }, badTestKeyEnv)).status, 503);
+  const badLiveKeyEnv = { ...env, STRIPE_SECRET_KEY: "invalid_key" };
+  assert.equal((await (await get("/api/alerts/config", badLiveKeyEnv)).json()).ready, false);
+  assert.equal((await post({ plan: "season_pass", setupId }, badLiveKeyEnv)).status, 503);
+
+  // Rejects legacy channels, bad plans, bad setupId, out-of-grid pins, and SSRF push origins.
+  for (const badCheckout of [
+    { plan: "other", setupId },
+    { plan: "season_pass", setupId: "not-a-uuid" },
+    { plan: "season_pass", setupId: crypto.randomUUID() },
+    { plan: "season_pass", setupId, channel: "Email", destination: "person@example.test" },
+    { plan: "season_pass", setupId, channel: "Pushover", destination: "x".repeat(30) },
+    { plan: "season_pass", setupId, channel: "Telegram", destination: "@sky" },
+    { plan: "season_pass", setupId, channel: "Webhook", destination: "https://example.test/hook" },
+  ]) {
+    assert.equal((await post(badCheckout, env)).status, 400);
+  }
+
+  for (const badSetup of [
+    {
+      subscription: { ...sub.subscription, endpoint: "https://evil.example/push" },
+      pins: ["57,-3"],
+      aurora: 30,
+      cloud: 25,
+    },
+    {
+      subscription: { ...sub.subscription, endpoint: "https://127.0.0.1/push" },
+      pins: ["57,-3"],
+      aurora: 30,
+      cloud: 25,
+    },
+    {
+      subscription: { ...sub.subscription, keys: { ...sub.subscription.keys, p256dh: "AAAA" } },
+      pins: ["57,-3"],
+      aurora: 30,
+      cloud: 25,
+    },
+    {
+      subscription: { ...sub.subscription, keys: { ...sub.subscription.keys, auth: "AAAA" } },
+      pins: ["57,-3"],
+      aurora: 30,
+      cloud: 25,
+    },
+    { subscription: sub.subscription, pins: ["39.9,0"], aurora: 30, cloud: 25 },
+    { subscription: sub.subscription, pins: ["78.1,0"], aurora: 30, cloud: 25 },
+    { subscription: sub.subscription, pins: ["55,-35.1"], aurora: 30, cloud: 25 },
+    { subscription: sub.subscription, pins: ["55,45.1"], aurora: 30, cloud: 25 },
+    { subscription: sub.subscription, pins: ["95,3"], aurora: 30, cloud: 25 },
+    { subscription: sub.subscription, pins: [], aurora: 30, cloud: 25 },
+    { subscription: sub.subscription, pins: Array(6).fill("57,-3"), aurora: 30, cloud: 25 },
+    { subscription: sub.subscription, pins: ["57,-3"], aurora: 101, cloud: 25 },
+    { subscription: sub.subscription, pins: ["57,-3"], aurora: 30, cloud: 26 },
+  ]) {
+    assert.equal((await post(badSetup, env, "/api/alerts/register-push")).status, 400);
+  }
+
+  // Cross-origin, cross-site, oversized body, wrong content-type, wrong method, and rate limit guards.
+  assert.equal(
+    (await worker.fetch(new Request(origin + "/api/alerts/register-push", { method: "GET" }), env)).status,
+    405,
+  );
+  assert.equal((await worker.fetch(new Request(origin + "/api/alerts/test", { method: "GET" }), env)).status, 405);
+  assert.equal(
+    (await worker.fetch(new Request(origin + "/api/alerts/update-push", { method: "GET" }), env)).status,
+    405,
+  );
+  assert.equal((await worker.fetch(new Request(origin + "/api/checkout", { method: "GET" }), env)).status, 405);
+  assert.equal(
+    (await post({ plan: "season_pass", setupId }, env, "/api/checkout", { Origin: "https://evil.example" })).status,
+    403,
+  );
+  assert.equal(
+    (await post({ plan: "season_pass", setupId }, env, "/api/checkout", { "Sec-Fetch-Site": "cross-site" })).status,
+    403,
+  );
+  assert.equal(
+    (await post({ plan: "season_pass", setupId }, env, "/api/checkout", { "Content-Type": "text/plain" })).status,
+    415,
+  );
+  assert.equal((await post({ plan: "season_pass", setupId, pad: "x".repeat(4200) }, env)).status, 413);
+
+  // Unpaid or unknown tokens rejected on POST /api/alerts/test and POST /api/alerts/update-push.
+  assert.equal((await post({ token: "not-a-uuid" }, env, "/api/alerts/test")).status, 400);
+  assert.equal((await post({ token: crypto.randomUUID() }, env, "/api/alerts/test")).status, 401);
+  assert.equal(
+    (await post({ token: crypto.randomUUID(), subscription: sub.subscription }, env, "/api/alerts/update-push")).status,
+    401,
+  );
+
+  // Rate limit enforces 429 + Retry-After.
+  let hits = 0;
+  const limitedEnv = {
+    ...env,
+    WAITLIST_LIMITER: {
+      async limit() {
+        hits++;
+        return { success: hits <= 1 };
+      },
+    },
+  };
   assert.equal(
     (
-      await worker.fetch(
-        new Request(origin + "/api/stripe/webhook", { method: "POST", headers: { "stripe-signature": "invalid" } }),
-        env,
+      await post(
+        { subscription: sub.subscription, pins: ["57,-3"], aurora: 30, cloud: 25 },
+        limitedEnv,
+        "/api/alerts/register-push",
       )
     ).status,
-    400,
+    200,
   );
+  const throttled = await post(
+    { subscription: sub.subscription, pins: ["57,-3"], aurora: 30, cloud: 25 },
+    limitedEnv,
+    "/api/alerts/register-push",
+  );
+  assert.equal(throttled.status, 429);
+  assert.equal(throttled.headers.get("retry-after"), "60");
+  assert.equal((await post({ token: crypto.randomUUID() }, limitedEnv, "/api/alerts/test")).status, 429);
+  assert.equal(
+    (await post({ token: crypto.randomUUID(), subscription: sub.subscription }, limitedEnv, "/api/alerts/update-push"))
+      .status,
+    429,
+  );
+
+  // Undefined Stripe mode rejects webhook (400) and entitlement lookup (503).
+  const noStripeEnv = { ...env };
+  delete noStripeEnv.STRIPE_TEST_SECRET_KEY;
+  assert.equal((await get("/api/entitlement?token=" + crypto.randomUUID(), noStripeEnv)).status, 503);
+  const ts = Math.floor(Date.now() / 1000);
+  const rawBody = JSON.stringify({
+    type: "checkout.session.completed",
+    livemode: false,
+    data: { object: { id: "cs_test_1" } },
+  });
+  const sig = createHmac("sha256", noStripeEnv.STRIPE_WEBHOOK_SECRET).update(`${ts}.${rawBody}`).digest("hex");
+  const modeMissingWebhook = await worker.fetch(
+    new Request(origin + "/api/stripe/webhook", {
+      method: "POST",
+      headers: { "Stripe-Signature": `t=${ts},v1=${sig}` },
+      body: rawBody,
+    }),
+    noStripeEnv,
+  );
+  assert.equal(modeMissingWebhook.status, 400);
+  assert.equal(network.mock.callCount(), 0);
 });
-await test("paid season access survives concurrent retries and expires after April UTC", async (t) => {
+
+await test("paid unlock in Stripe test mode, opaque checkout metadata, real test alert, 410 reconnect and revocations", async (t) => {
   let now = start;
   t.mock.method(Date, "now", () => now);
-  const { send, store, lookup, env } = payments();
-  const byId = "session_id=" + paid.id;
-  assert.equal((await lookup(byId)).status, "pending");
-  const results = await Promise.all([send(completed, paid, { age: 300 }), send(completed, paid)]);
+  const { env, store, vapid, send, lookup, register } = await payments();
+  const sub = await makePushSubscriber("https://fcm.googleapis.com/fcm/send/paid-user-9a2f");
+  const { setupId, maskedEndpoint } = await register(sub, { pins: ["57.07,-3.66"], aurora: 30, cloud: 25 });
+  assert.equal(maskedEndpoint, "fcm.googleapis.com (…9a2f)");
+
+  // 1. Checkout sends Idempotency-Key and ONLY opaque setup_id + plan metadata to Stripe.
+  const stripeCalls = [];
+  const pushCalls = [];
+  let pushStatus = 201;
+  const stripeResponses = [
+    Response.json({ url: "https://checkout.stripe.com/test-season", livemode: false }),
+    Response.json({ url: "https://checkout.stripe.com/test-monthly", livemode: false }),
+    Response.json({ url: "https://checkout.stripe.com/wrong-mode", livemode: true }),
+    Response.json({ url: origin, livemode: false }),
+    new Response("private stripe failure", { status: 500 }),
+  ];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    const href = String(url);
+    if (href.startsWith("https://api.stripe.com/")) {
+      if (options?.method === "GET") return new Response(null, { status: 404 });
+      stripeCalls.push({ url, options });
+      return stripeResponses.shift();
+    }
+    pushCalls.push({ url, options });
+    return new Response(null, { status: pushStatus });
+  });
+
+  for (const [plan, amount, mode, expectedUrl] of [
+    ["season_pass", "900", "payment", "https://checkout.stripe.com/test-season"],
+    ["monthly_alerts", "500", "subscription", "https://checkout.stripe.com/test-monthly"],
+  ]) {
+    const res = await post({ plan, setupId }, env);
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { url: expectedUrl });
+    const call = stripeCalls.at(-1);
+    assert.equal(call.url, "https://api.stripe.com/v1/checkout/sessions");
+    assert.equal(call.options.headers["Idempotency-Key"], `checkout-${setupId}-${plan}`);
+    const body = call.options.body;
+    assert.equal(body.get("line_items[0][price_data][unit_amount]"), amount);
+    assert.equal(body.get("line_items[0][price_data][currency]"), "gbp");
+    assert.equal(body.get("line_items[0][price_data][recurring][interval]"), mode === "subscription" ? "month" : null);
+    assert.equal(body.get("mode"), mode);
+    assert.equal(body.get("expires_at"), null, "expires_at must not be sent more than 24h before season end");
+    assert.equal(body.get("metadata[plan]"), plan);
+    assert.equal(body.get("metadata[setup_id]"), setupId);
+    assert.equal(body.get("metadata[pins]"), null);
+    assert.equal(body.get("metadata[destination]"), null);
+    assert.equal(body.get("metadata[channel]"), null);
+    assert.ok(!body.toString().includes(sub.subscription.endpoint));
+    assert.ok(!body.toString().includes(sub.subscription.keys.p256dh));
+  }
+  for (let i = 0; i < 3; i++) {
+    const badRes = await post({ plan: "season_pass", setupId }, env);
+    assert.equal(badRes.status, 502);
+    assert.doesNotMatch(await badRes.text(), /private stripe failure/);
+  }
+
+  // 2. Signed checkout.session.completed webhook unlocks entitlement & active alert.
+  const seasonSession = {
+    id: "cs_test_season_1",
+    metadata: { plan: "season_pass", setup_id: setupId },
+    currency: "gbp",
+    amount_total: 900,
+    mode: "payment",
+    payment_status: "paid",
+    payment_intent: "pi_test_season_1",
+  };
+  assert.equal((await lookup("session_id=" + seasonSession.id)).status, "pending");
+  const concurrent = await Promise.all([
+    send("checkout.session.completed", seasonSession, { age: 300 }),
+    send("checkout.session.completed", seasonSession),
+  ]);
   assert.deepEqual(
-    results.map((r) => r.status),
+    concurrent.map((r) => r.status),
     [200, 200],
   );
-  const access = await lookup(byId);
+  const access = await lookup("session_id=" + seasonSession.id);
   assert.equal(access.active, true);
+  assert.equal(access.mode, "test");
+  assert.equal(access.plan, "season_pass");
+  assert.equal(access.channel, "Push");
+  assert.equal(access.maskedEndpoint, "fcm.googleapis.com (…9a2f)");
+  assert.equal(access.pushGone, false);
   assert.equal(access.expiresAt, "2027-04-30T23:59:59Z");
-  assert.equal(store.size, 2);
-  assert.ok(store.has("entitlements/session-" + paid.id + ".json"));
-  assert.ok(store.has("entitlements/token-" + access.token + ".json"));
-  const link = "token=" + access.token;
-  assert.deepEqual(await lookup(link), access);
-  env.STRIPE_SECRET_KEY = "sk_test_" + crypto.randomUUID();
-  assert.equal((await lookup(link)).status, "unknown");
-  env.STRIPE_SECRET_KEY = "sk_live_" + crypto.randomUUID();
-  now = Date.parse("2027-05-01T00:00:00Z") - 1;
-  assert.equal((await lookup(link)).active, true);
-  now++;
-  assert.equal((await lookup(link)).status, "expired");
-  assert.equal((await lookup(byId)).active, false);
-});
-await test("delayed monthly payment recovers a partial write and cannot reopen a deleted subscription", async () => {
-  const { send, lookup, env, store } = payments();
-  const byId = "session_id=" + monthly.id;
-  await send(completed, { ...monthly, payment_status: "unpaid" });
-  assert.equal(store.size, 0);
-  const put = env.SKY.put.bind(env.SKY);
-  env.SKY.put = async (key, ...args) => {
-    if (key.startsWith("entitlements/token-")) throw Error("interrupted");
-    return put(key, ...args);
+  assert.ok(!JSON.stringify(access).includes(sub.subscription.endpoint));
+  assert.ok(store.has("alerts/active/" + access.token + ".json"));
+  assert.deepEqual(await lookup("token=" + access.token), access);
+
+  // 3. POST /api/alerts/test delivers a real RFC 8291 encrypted push with valid RFC 8292 VAPID JWT.
+  const testRes = await post({ token: access.token }, env, "/api/alerts/test");
+  assert.equal(testRes.status, 200);
+  assert.deepEqual(await testRes.json(), { ok: true, status: 201, maskedEndpoint: "fcm.googleapis.com (…9a2f)" });
+  assert.equal(pushCalls.length, 1);
+  await verifyVapidAuthorization(
+    pushCalls[0].options.headers["Authorization"],
+    "https://fcm.googleapis.com",
+    DEFAULT_VAPID_SUBJECT,
+    vapid,
+    now,
+  );
+  const decryptedTest = await decryptRfc8291(pushCalls[0].options.body, sub);
+  assert.match(decryptedTest.title, /test alert/i);
+
+  // 4. Push 410 marks subscription gone; subsequent test fails with 410 without network call; update-push restores it.
+  pushStatus = 410;
+  const goneRes = await post({ token: access.token }, env, "/api/alerts/test");
+  assert.equal(goneRes.status, 410);
+  assert.equal((await goneRes.json()).gone, true);
+  assert.equal(pushCalls.length, 2);
+  const cachedGoneRes = await post({ token: access.token }, env, "/api/alerts/test");
+  assert.equal(cachedGoneRes.status, 410);
+  assert.equal(pushCalls.length, 2, "gone subscription must not retry push endpoint");
+  assert.equal((await lookup("token=" + access.token)).pushGone, true);
+
+  // Replaying checkout.session.completed must NOT resurrect the gone push state.
+  assert.equal((await send("checkout.session.completed", seasonSession)).status, 200);
+  assert.equal((await lookup("token=" + access.token)).pushGone, true);
+
+  // Update push subscription clears gone and restores delivery.
+  const newSub = await makePushSubscriber("https://updates.push.services.mozilla.com/wpush/v2/reconnected-7c1e");
+  const updateRes = await post(
+    { token: access.token, subscription: newSub.subscription },
+    env,
+    "/api/alerts/update-push",
+  );
+  assert.equal(updateRes.status, 200);
+  assert.deepEqual(await updateRes.json(), { ok: true, maskedEndpoint: "updates.push.services.mozilla.com (…7c1e)" });
+  assert.equal((await lookup("token=" + access.token)).maskedEndpoint, "updates.push.services.mozilla.com (…7c1e)");
+  assert.equal((await lookup("token=" + access.token)).pushGone, false);
+  pushStatus = 201;
+  const afterUpdateTest = await post({ token: access.token }, env, "/api/alerts/test");
+  assert.equal(afterUpdateTest.status, 200);
+  assert.equal(pushCalls.length, 3);
+  assert.equal(pushCalls[2].url, newSub.subscription.endpoint);
+  assert.match((await decryptRfc8291(pushCalls[2].options.body, newSub)).title, /test alert/i);
+
+  // 5. Partial refund does NOT revoke; full charge.refunded revokes entitlement, deletes active alert, blocks test alert.
+  assert.equal(
+    (
+      await send("charge.refunded", {
+        id: "ch_test_partial",
+        payment_intent: "pi_test_season_1",
+        amount: 900,
+        amount_refunded: 200,
+        refunded: false,
+      })
+    ).status,
+    200,
+  );
+  assert.equal((await lookup("token=" + access.token)).active, true);
+
+  assert.equal(
+    (
+      await send("charge.refunded", {
+        id: "ch_test_full",
+        payment_intent: "pi_test_season_1",
+        amount: 900,
+        amount_refunded: 900,
+        refunded: true,
+      })
+    ).status,
+    200,
+  );
+  assert.equal((await lookup("token=" + access.token)).status, "revoked");
+  assert.equal(store.has("alerts/active/" + access.token + ".json"), false);
+  assert.equal((await post({ token: access.token }, env, "/api/alerts/test")).status, 403);
+  // Replaying checkout.session.completed after refund must NOT resurrect entitlement or active alert.
+  assert.equal((await send("checkout.session.completed", seasonSession)).status, 200);
+  assert.equal((await lookup("token=" + access.token)).status, "revoked");
+  assert.equal(store.has("alerts/active/" + access.token + ".json"), false);
+
+  // 6. Monthly subscription: delayed payment partial-write recovery, subscription.updated (canceled), subscription.deleted, and early tombstones.
+  const monthlySession = {
+    id: "cs_test_monthly_1",
+    metadata: { plan: "monthly_alerts", setup_id: setupId },
+    currency: "gbp",
+    amount_total: 500,
+    mode: "subscription",
+    payment_status: "paid",
+    subscription: "sub_test_monthly_1",
   };
-  assert.equal((await send(delayed, monthly)).status, 503);
-  assert.equal((await lookup(byId)).status, "pending");
-  env.SKY.put = put;
-  assert.equal((await send(delayed, monthly)).status, 200);
-  const access = await lookup(byId);
-  assert.equal(access.active, true);
-  assert.equal(access.plan, "monthly_alerts");
-  assert.equal(store.size, 3);
-  assert.equal((await send(deleted, { id: monthly.subscription })).status, 200);
-  assert.equal((await send(delayed, monthly)).status, 200);
-  for (const query of [byId, "token=" + access.token]) assert.equal((await lookup(query)).status, "revoked");
-  for (const key of ["session-" + monthly.id, "token-" + access.token]) {
-    const record = JSON.parse(store.get("entitlements/" + key + ".json").value);
-    assert.equal(record.status, "revoked");
-    assert.ok(Date.parse(record.revokedAt));
+  const origPut = env.SKY.put.bind(env.SKY);
+  env.SKY.put = async (key, ...args) => {
+    if (key.startsWith("alerts/active/")) throw Error("interrupted");
+    return origPut(key, ...args);
+  };
+  assert.equal((await send("checkout.session.async_payment_succeeded", monthlySession)).status, 503);
+  assert.equal((await lookup("session_id=" + monthlySession.id)).status, "pending");
+  env.SKY.put = origPut;
+  assert.equal((await send("checkout.session.async_payment_succeeded", monthlySession)).status, 200);
+  const monthlyAccess = await lookup("session_id=" + monthlySession.id);
+  assert.equal(monthlyAccess.active, true);
+  assert.equal(monthlyAccess.plan, "monthly_alerts");
+  assert.ok(store.has("alerts/active/" + monthlyAccess.token + ".json"));
+
+  // Active subscription.updated keeps entitlement active; canceled revokes it.
+  assert.equal(
+    (await send("customer.subscription.updated", { id: "sub_test_monthly_1", status: "active" })).status,
+    200,
+  );
+  assert.equal((await lookup("token=" + monthlyAccess.token)).active, true);
+  assert.equal(
+    (await send("customer.subscription.updated", { id: "sub_test_monthly_1", status: "canceled" })).status,
+    200,
+  );
+  assert.equal((await lookup("token=" + monthlyAccess.token)).status, "revoked");
+  assert.equal(store.has("alerts/active/" + monthlyAccess.token + ".json"), false);
+  assert.equal((await post({ token: monthlyAccess.token }, env, "/api/alerts/test")).status, 403);
+  assert.equal((await send("checkout.session.async_payment_succeeded", monthlySession)).status, 200);
+  assert.equal((await lookup("token=" + monthlyAccess.token)).status, "revoked");
+
+  // Out-of-order early deletion & early refund tombstones prevent later activation.
+  await send("customer.subscription.deleted", { id: "sub_test_early" });
+  await send("checkout.session.completed", {
+    ...monthlySession,
+    id: "cs_test_early_sub",
+    subscription: "sub_test_early",
+  });
+  assert.equal((await lookup("session_id=cs_test_early_sub")).status, "revoked");
+
+  const earlyRefundEventId = "evt_test_early_refund_1";
+  assert.equal(
+    (
+      await send(
+        "charge.refunded",
+        { id: "ch_early", payment_intent: "pi_test_early", refunded: true },
+        { id: earlyRefundEventId },
+      )
+    ).status,
+    503,
+    "unresolved early refund must persist reconciliation record and return retryable 503",
+  );
+  assert.ok(store.has("reconcile/refund/" + earlyRefundEventId + ".json"));
+  await send("checkout.session.completed", {
+    ...seasonSession,
+    id: "cs_test_early_refund",
+    payment_intent: "pi_test_early",
+  });
+  assert.equal((await lookup("session_id=cs_test_early_refund")).status, "revoked");
+  // Retrying charge.refunded now matches locally and returns 200.
+  assert.equal(
+    (
+      await send(
+        "charge.refunded",
+        { id: "ch_early", payment_intent: "pi_test_early", refunded: true },
+        { id: earlyRefundEventId },
+      )
+    ).status,
+    200,
+  );
+
+  // Negative webhook payloads grant nothing (unpaid, wrong amount, wrong currency, wrong mode, wrong plan).
+  const storeKeysBeforeNegative = store.size;
+  for (const override of [
+    { id: "cs_test_neg_1", payment_status: "unpaid" },
+    { id: "cs_test_neg_2", amount_total: 1 },
+    { id: "cs_test_neg_3", currency: "usd" },
+    { id: "cs_test_neg_4", mode: "subscription" },
+    { id: "cs_test_neg_5", metadata: { plan: "other", setup_id: setupId } },
+  ]) {
+    assert.equal((await send("checkout.session.completed", { ...seasonSession, ...override })).status, 200);
   }
-  const early = payments();
-  await early.send(deleted, { id: monthly.subscription });
-  await early.send(completed, monthly);
-  assert.equal((await early.lookup(byId)).status, "revoked");
+  assert.equal(store.size, storeKeysBeforeNegative);
+
+  // Paid webhook referencing a missing setup returns retryable 503 and redacts Checkout Session ID from logs.
+  const warnLogs = [];
+  t.mock.method(console, "warn", (...args) => warnLogs.push(args.join(" ")));
+  const missingSetupEventId = "evt_test_missing_setup_1";
+  assert.equal(
+    (
+      await send(
+        "checkout.session.completed",
+        {
+          ...seasonSession,
+          id: "cs_test_missing_setup",
+          metadata: { plan: "season_pass", setup_id: crypto.randomUUID() },
+        },
+        { id: missingSetupEventId },
+      )
+    ).status,
+    503,
+  );
+  const missingWarn = warnLogs.find((line) => line.includes("stripe.webhook.missing_setup"));
+  assert.ok(missingWarn && missingWarn.includes(missingSetupEventId));
+  assert.ok(!missingWarn.includes("cs_test_missing_setup"), "must never log full Checkout Session ID");
+
+  // Mode mismatch rejects lookup & unsigned/stale webhooks grant nothing.
+  for (const options of [{ missing: true }, { bad: true }, { age: 301 }, { age: -301 }, { livemode: true }])
+    assert.equal((await send("checkout.session.completed", seasonSession, options)).status, 400);
+
+  // Winter season pass sends fixed SEASON_END_UNIX only in final 24h (identical across retries), closes within 30m,
+  // and records deduplicated reconciliation on late completion without logging Checkout Session ID.
+  const passEndSec = Math.floor(Date.parse("2027-04-30T23:59:59Z") / 1000);
+  now = (passEndSec - 7200) * 1000;
+  stripeResponses.push(
+    Response.json({ url: "https://checkout.stripe.com/capped-1", livemode: false }),
+    Response.json({ url: "https://checkout.stripe.com/capped-2", livemode: false }),
+  );
+  assert.equal((await post({ plan: "season_pass", setupId }, env)).status, 200);
+  const firstFinal24hExpiry = stripeCalls.at(-1).options.body.get("expires_at");
+  assert.equal(firstFinal24hExpiry, String(passEndSec));
+  now = (passEndSec - 6600) * 1000;
+  assert.equal((await post({ plan: "season_pass", setupId }, env)).status, 200);
+  assert.equal(
+    stripeCalls.at(-1).options.body.get("expires_at"),
+    firstFinal24hExpiry,
+    "retry under same Idempotency-Key must send identical fixed expires_at",
+  );
+  now = (passEndSec - 1799) * 1000;
+  assert.equal((await post({ plan: "season_pass", setupId }, env)).status, 400);
+  // Late-completed season pass webhook records deduplicated reconciliation + expired entitlement without alerts/active.
+  now = Date.parse("2027-05-01T00:00:05Z");
+  const lateSession = {
+    id: "cs_test_late_season",
+    metadata: { plan: "season_pass", setup_id: setupId },
+    currency: "gbp",
+    amount_total: 900,
+    mode: "payment",
+    payment_status: "paid",
+  };
+  const lateEventId = "evt_test_late_season_1";
+  assert.equal((await send("checkout.session.async_payment_succeeded", lateSession, { id: lateEventId })).status, 200);
+  assert.equal((await send("checkout.session.async_payment_succeeded", lateSession, { id: lateEventId })).status, 200);
+  const lateAccess = await lookup("session_id=" + lateSession.id);
+  assert.equal(lateAccess.status, "expired");
+  assert.equal(lateAccess.active, false);
+  assert.equal(lateAccess.mode, "test");
+  const lateSessionRecord = JSON.parse(store.get("entitlements/session-" + lateSession.id + ".json").value);
+  assert.equal(store.has("alerts/active/" + lateSessionRecord.token + ".json"), false);
+  assert.ok(store.has("reconcile/late-season/" + lateEventId + ".json"));
+  const lateWarn = warnLogs.find((line) => line.includes("stripe.webhook.late_season_pass"));
+  assert.ok(lateWarn && lateWarn.includes(lateEventId));
+  assert.ok(!lateWarn.includes("cs_test_late_season"), "must never log full Checkout Session ID");
+
+  // Season pass expiry boundary (2027-04-30T23:59:59Z + 1s) & subscription.updated unpaid status
+  now = start;
+  const expSession = {
+    id: "cs_test_expiry_1",
+    metadata: { plan: "season_pass", setup_id: setupId },
+    currency: "gbp",
+    amount_total: 900,
+    mode: "payment",
+    payment_status: "paid",
+  };
+  await send("checkout.session.completed", expSession);
+  const expAccess = await lookup("session_id=" + expSession.id);
+  now = Date.parse("2027-05-01T00:00:00Z") - 1;
+  assert.equal((await lookup("token=" + expAccess.token)).active, true);
+  now++;
+  assert.equal((await lookup("token=" + expAccess.token)).status, "expired");
+  assert.equal((await post({ token: expAccess.token }, env, "/api/alerts/test")).status, 403);
+
+  now = start;
+  const unpaidSession = {
+    ...monthlySession,
+    id: "cs_test_unpaid_upd",
+    subscription: "sub_test_unpaid_upd",
+  };
+  await send("checkout.session.completed", unpaidSession);
+  const unpaidAccess = await lookup("session_id=" + unpaidSession.id);
+  assert.equal(unpaidAccess.active, true);
+  assert.equal(
+    (await send("customer.subscription.updated", { id: "sub_test_unpaid_upd", status: "unpaid" })).status,
+    200,
+  );
+  assert.equal((await lookup("token=" + unpaidAccess.token)).status, "revoked");
+  assert.equal(store.has("alerts/active/" + unpaidAccess.token + ".json"), false);
+});
+
+await test("monthly subscription full refunds (first payment, renewal, Stripe API fallback, early refund & replay) revoke access", async (t) => {
+  const now = start;
+  t.mock.method(Date, "now", () => now);
+  const { store, send, lookup, register } = await payments();
+  const sub = await makePushSubscriber("https://fcm.googleapis.com/fcm/send/monthly-ref-5a5a");
+  const { setupId } = await register(sub, { pins: ["57.07,-3.66"], aurora: 30, cloud: 25 });
+
+  // 1) First-payment refund linked via invoice.paid (Checkout session has payment_intent: null).
+  const firstMonthly = {
+    id: "cs_test_m_first",
+    metadata: { plan: "monthly_alerts", setup_id: setupId },
+    currency: "gbp",
+    amount_total: 500,
+    mode: "subscription",
+    payment_status: "paid",
+    payment_intent: null,
+    subscription: "sub_test_m_first",
+    invoice: "in_test_m_first",
+  };
+  assert.equal((await send("checkout.session.completed", firstMonthly)).status, 200);
+  const firstAccess = await lookup("session_id=" + firstMonthly.id);
+  assert.equal(firstAccess.active, true);
+  assert.equal(
+    (
+      await send("invoice.paid", {
+        id: "in_test_m_first",
+        parent: { subscription_details: { subscription: "sub_test_m_first" } },
+        payments: { data: [{ payment: { payment_intent: "pi_test_m_first", charge: "ch_test_m_first" } }] },
+      })
+    ).status,
+    200,
+  );
+  assert.equal(
+    (
+      await send("charge.refunded", {
+        id: "ch_test_m_first",
+        payment_intent: "pi_test_m_first",
+        amount: 500,
+        amount_refunded: 500,
+        refunded: true,
+      })
+    ).status,
+    200,
+  );
+  assert.equal((await lookup("token=" + firstAccess.token)).status, "revoked");
+  assert.equal(store.has("alerts/active/" + firstAccess.token + ".json"), false);
+  // Replaying checkout.session.completed or invoice.paid must NOT resurrect access.
+  assert.equal((await send("checkout.session.completed", firstMonthly)).status, 200);
+  assert.equal((await lookup("token=" + firstAccess.token)).status, "revoked");
+  assert.equal(store.has("alerts/active/" + firstAccess.token + ".json"), false);
+
+  // 2) Renewal payment refund linked via invoice.payment_succeeded.
+  const renewMonthly = {
+    ...firstMonthly,
+    id: "cs_test_m_renew",
+    subscription: "sub_test_m_renew",
+    invoice: "in_test_m_init",
+  };
+  assert.equal((await send("checkout.session.completed", renewMonthly)).status, 200);
+  const renewAccess = await lookup("session_id=" + renewMonthly.id);
+  assert.equal(
+    (
+      await send("invoice.payment_succeeded", {
+        id: "in_test_m_renewal_2",
+        subscription: "sub_test_m_renew",
+        payment_intent: "pi_test_m_renewal_2",
+        charge: "ch_test_m_renewal_2",
+      })
+    ).status,
+    200,
+  );
+  assert.equal(
+    (
+      await send("charge.refunded", {
+        id: "ch_test_m_renewal_2",
+        payment_intent: "pi_test_m_renewal_2",
+        refunded: true,
+      })
+    ).status,
+    200,
+  );
+  assert.equal((await lookup("token=" + renewAccess.token)).status, "revoked");
+  assert.equal(store.has("alerts/active/" + renewAccess.token + ".json"), false);
+
+  // 3) Missed invoice webhook: charge.refunded resolves subscription via valid Stripe API endpoints (and returns 503 on transient failure).
+  const apiMonthly = {
+    ...firstMonthly,
+    id: "cs_test_m_api",
+    subscription: "sub_test_m_api",
+    invoice: null,
+  };
+  assert.equal((await send("checkout.session.completed", apiMonthly)).status, 200);
+  const apiAccess = await lookup("session_id=" + apiMonthly.id);
+  const stripeLookupUrls = [];
+  let stripeLookupDown = true;
+  t.mock.method(globalThis, "fetch", async (url) => {
+    const href = String(url);
+    stripeLookupUrls.push(href);
+    if (stripeLookupDown) return new Response("upstream error", { status: 503 });
+    const parsed = new URL(href);
+    if (parsed.pathname === "/v1/invoice_payments") {
+      // Stripe /v1/invoice_payments only accepts payment[type]=payment_intent & payment[payment_intent], never charge.
+      assert.equal(parsed.searchParams.get("payment[type]"), "payment_intent");
+      assert.equal(parsed.searchParams.get("payment[charge]"), null);
+      if (parsed.searchParams.get("payment[payment_intent]") === "pi_test_m_api") {
+        return Response.json({ data: [{ invoice: "in_test_m_api_lookup" }] });
+      }
+      return Response.json({ data: [] });
+    }
+    if (parsed.pathname === "/v1/charges/ch_test_m_chonly") {
+      return Response.json({ id: "ch_test_m_chonly", invoice: "in_test_m_local_linked" });
+    }
+    if (parsed.pathname === "/v1/charges/ch_test_m_unres") {
+      return Response.json({ id: "ch_test_m_unres", invoice: "in_test_m_404" });
+    }
+    if (parsed.pathname === "/v1/invoices/in_test_m_api_lookup") {
+      return Response.json({
+        id: "in_test_m_api_lookup",
+        parent: { subscription_details: { subscription: "sub_test_m_api" } },
+      });
+    }
+    return new Response(null, { status: 404 });
+  });
+  assert.equal(
+    (
+      await send("charge.refunded", {
+        id: "ch_test_m_api",
+        payment_intent: "pi_test_m_api",
+        refunded: true,
+      })
+    ).status,
+    503,
+    "transient Stripe invoice lookup failure must return 503 for retry",
+  );
+  assert.equal((await lookup("token=" + apiAccess.token)).active, true);
+  stripeLookupDown = false;
+  assert.equal(
+    (
+      await send("charge.refunded", {
+        id: "ch_test_m_api",
+        payment_intent: "pi_test_m_api",
+        refunded: true,
+      })
+    ).status,
+    200,
+  );
+  assert.equal((await lookup("token=" + apiAccess.token)).status, "revoked");
+  assert.equal(store.has("alerts/active/" + apiAccess.token + ".json"), false);
+  assert.ok(
+    stripeLookupUrls.some((u) =>
+      u.includes("/v1/invoice_payments?payment[type]=payment_intent&payment[payment_intent]=pi_test_m_api&limit=1"),
+    ),
+  );
+
+  // 3b) Charge-only refund (no payment_intent) uses GET /v1/charges/<ch> and checks local R2 entitlements/in-* FIRST
+  // so a Stripe /v1/invoices/<id> 404 still revokes access!
+  const localInvMonthly = {
+    ...firstMonthly,
+    id: "cs_test_m_local_inv",
+    subscription: "sub_test_m_local_inv",
+    invoice: "in_test_m_local_linked",
+  };
+  assert.equal((await send("checkout.session.completed", localInvMonthly)).status, 200);
+  const localInvAccess = await lookup("session_id=" + localInvMonthly.id);
+  assert.equal(localInvAccess.active, true);
+  assert.equal(
+    (
+      await send("charge.refunded", {
+        id: "ch_test_m_chonly",
+        payment_intent: null,
+        invoice: null,
+        refunded: true,
+      })
+    ).status,
+    200,
+  );
+  assert.equal((await lookup("token=" + localInvAccess.token)).status, "revoked");
+  assert.equal(store.has("alerts/active/" + localInvAccess.token + ".json"), false);
+  assert.ok(stripeLookupUrls.some((u) => u.endsWith("/v1/charges/ch_test_m_chonly")));
+  assert.ok(!stripeLookupUrls.some((u) => u.includes("/v1/invoices/in_test_m_local_linked")));
+
+  // 3c) Unresolvable full refund (invoice 404 and no local mapping) persists reconciliation record and returns 503.
+  const unresEventId = "evt_test_unres_refund_1";
+  assert.equal(
+    (
+      await send(
+        "charge.refunded",
+        { id: "ch_test_m_unres", payment_intent: null, invoice: null, refunded: true },
+        { id: unresEventId },
+      )
+    ).status,
+    503,
+  );
+  assert.ok(store.has("reconcile/refund/" + unresEventId + ".json"));
+
+  // 4) Early refund arriving before invoice.paid & checkout.session.completed persists reconciliation (503),
+  // reconciles immediately on invoice.paid + checkout, and returns 200 on retry.
+  const earlyMonthlyEventId = "evt_test_m_early_1";
+  assert.equal(
+    (
+      await send(
+        "charge.refunded",
+        {
+          id: "ch_test_m_early",
+          payment_intent: "pi_test_m_early",
+          refunded: true,
+        },
+        { id: earlyMonthlyEventId },
+      )
+    ).status,
+    503,
+  );
+  assert.ok(store.has("reconcile/refund/" + earlyMonthlyEventId + ".json"));
+  assert.equal(
+    (
+      await send("invoice.paid", {
+        id: "in_test_m_early",
+        subscription: "sub_test_m_early",
+        payment_intent: "pi_test_m_early",
+        charge: "ch_test_m_early",
+      })
+    ).status,
+    200,
+  );
+  assert.equal(
+    (
+      await send("checkout.session.completed", {
+        ...firstMonthly,
+        id: "cs_test_m_early",
+        subscription: "sub_test_m_early",
+        invoice: "in_test_m_early",
+      })
+    ).status,
+    200,
+  );
+  assert.equal((await lookup("session_id=cs_test_m_early")).status, "revoked");
+  assert.equal(
+    (
+      await send(
+        "charge.refunded",
+        {
+          id: "ch_test_m_early",
+          payment_intent: "pi_test_m_early",
+          refunded: true,
+        },
+        { id: earlyMonthlyEventId },
+      )
+    ).status,
+    200,
+  );
+});
+
+await test("dispatchAlerts evaluates darkness at dispatch now, enforces 6h cooldown, handles 410/5xx, skips revoked/expired/unpaid, and paginates R2", async (t) => {
+  const { env, store, vapid, send, lookup, register, getListCalls } = await payments();
+  const resolvedVapid = await resolveVapidConfig(env);
+
+  // Pick a winter dusk hour for Cairngorms (57.07, -3.66) where top-of-hour is twilight (sun > -18)
+  // and +45 minutes later is full astronomical darkness (sun <= -18).
+  const baseDay = Date.UTC(2026, 11, 28, 17, 0);
+  let twilightTop = baseDay;
+  while (!(sun(57.07, -3.66, twilightTop) > -18 && sun(57.07, -3.66, twilightTop + 45 * 60000) <= -18)) {
+    twilightTop += 3600000;
+  }
+  const darkNow = twilightTop + 45 * 60000;
+  assert.ok(sun(57.07, -3.66, twilightTop) > -18);
+  assert.ok(sun(57.07, -3.66, darkNow) <= -18);
+
+  const liveSnapshot = {
+    start: twilightTop,
+    mode: "live",
+    observed: new Date(twilightTop).toISOString(),
+    kpObserved: twilightTop,
+    metUpdated: twilightTop,
+    kp: 5,
+    field: Array(81 * 39).fill(55),
+    places: [{ name: "Cairngorms", lat: 57.07, lon: -3.66, updated: twilightTop, cloud: Array(49).fill(10) }],
+  };
+
+  // Seed 5 subscribers so R2 pageSize=2 must follow truncated/cursor across multiple pages:
+  // 1) activeA (healthy, triggers)
+  // 2) activeB (transient 503 then recovers on next tick)
+  // 3) goneUser (returns 410 -> marked gone, skipped on next tick)
+  // 4) expiredUser (pass expired -> deleted, never sent)
+  // 5) unpaidOrphan (no entitlement record -> deleted, never sent)
+  // 6) corruptedRecord (bad JSON -> isolated, does not abort others)
+  const subA = await makePushSubscriber("https://fcm.googleapis.com/fcm/send/user-a-1111");
+  const subB = await makePushSubscriber("https://fcm.googleapis.com/fcm/send/user-b-2222");
+  const subGone = await makePushSubscriber("https://fcm.googleapis.com/fcm/send/user-g-3333");
+  const subExpired = await makePushSubscriber("https://fcm.googleapis.com/fcm/send/user-e-4444");
+  const subUnpaid = await makePushSubscriber("https://fcm.googleapis.com/fcm/send/user-u-5555");
+
+  const grantUser = async (sub, id, pi) => {
+    const { setupId } = await register(sub, { pins: ["57.07,-3.66"], aurora: 30, cloud: 25 });
+    t.mock.method(Date, "now", () => darkNow);
+    await send("checkout.session.completed", {
+      id,
+      metadata: { plan: "season_pass", setup_id: setupId },
+      currency: "gbp",
+      amount_total: 900,
+      mode: "payment",
+      payment_status: "paid",
+      payment_intent: pi,
+    });
+    return lookup("session_id=" + id);
+  };
+
+  const accessA = await grantUser(subA, "cs_test_disp_a", "pi_test_disp_a");
+  const accessB = await grantUser(subB, "cs_test_disp_b", "pi_test_disp_b");
+  const accessGone = await grantUser(subGone, "cs_test_disp_g", "pi_test_disp_g");
+  const accessExpired = await grantUser(subExpired, "cs_test_disp_e", "pi_test_disp_e");
+  // Force accessExpired to already be expired
+  for (const key of [
+    "entitlements/token-" + accessExpired.token + ".json",
+    "alerts/active/" + accessExpired.token + ".json",
+  ]) {
+    const obj = JSON.parse(store.get(key).value);
+    obj.expiresAt = new Date(twilightTop - 5000).toISOString();
+    await env.SKY.put(key, JSON.stringify(obj));
+  }
+  // Orphaned active alert with no entitlement record
+  const unpaidToken = crypto.randomUUID();
+  await env.SKY.put(
+    "alerts/active/" + unpaidToken + ".json",
+    JSON.stringify({
+      token: unpaidToken,
+      sessionId: "cs_test_unpaid",
+      plan: "season_pass",
+      livemode: false,
+      status: "active",
+      subscriptionId: null,
+      paymentIntentId: null,
+      expiresAt: null,
+      setupId: crypto.randomUUID(),
+      subscription: subUnpaid.subscription,
+      maskedEndpoint: "fcm.googleapis.com (…5555)",
+      pins: ["57.07,-3.66"],
+      aurora: 30,
+      cloud: 25,
+      createdAt: new Date(darkNow).toISOString(),
+    }),
+  );
+  // Corrupted JSON entry to verify per-subscriber error isolation
+  await env.SKY.put("alerts/active/corrupted.json", "{not-json");
+
+  const delivered = [];
+  let bShouldFail = true;
+  const mockFetcher = async (url, init) => {
+    delivered.push({ url, init });
+    if (url === subGone.subscription.endpoint) return new Response(null, { status: 410 });
+    if (url === subB.subscription.endpoint && bShouldFail) return new Response(null, { status: 503 });
+    return new Response(null, { status: 201 });
+  };
+
+  // First check: at twilightTop (sun > -18), ZERO alerts fire even though aurora=55% and cloud=10%.
+  const twilightSummary = await dispatchAlerts(env.SKY, liveSnapshot, resolvedVapid, {
+    now: twilightTop,
+    mode: "test",
+    fetcher: mockFetcher,
+  });
+  assert.equal(twilightSummary.sent, 0);
+  assert.equal(delivered.length, 0);
+  // Pagination traversed all pages (6 keys / pageSize 2 => 3 list calls)
+  assert.ok(getListCalls() >= 3, "dispatchAlerts must paginate R2 list cursor");
+  // Expired & unpaid entries were cleaned up
+  assert.equal(store.has("alerts/active/" + accessExpired.token + ".json"), false);
+  assert.equal(store.has("alerts/active/" + unpaidToken + ".json"), false);
+
+  // Second check: at darkNow (45 min after top-of-hour, sun <= -18), A succeeds, B gets 503, Gone gets 410.
+  const firstRun = await dispatchAlerts(env.SKY, liveSnapshot, resolvedVapid, {
+    now: darkNow,
+    mode: "test",
+    fetcher: mockFetcher,
+  });
+  assert.equal(firstRun.sent, 1);
+  assert.equal(firstRun.failed, 1);
+  assert.equal(firstRun.gone, 1);
+  const msgA = delivered.find((d) => d.url === subA.subscription.endpoint);
+  assert.ok(msgA);
+  await verifyVapidAuthorization(
+    msgA.init.headers["Authorization"],
+    "https://fcm.googleapis.com",
+    DEFAULT_VAPID_SUBJECT,
+    vapid,
+    darkNow,
+  );
+  const plainA = await decryptRfc8291(msgA.init.body, subA);
+  assert.match(plainA.title, /Cairngorms/);
+  assert.match(plainA.body, /55% aurora.*10% cloud/);
+  assert.equal(plainA.url, "/?spot=cairngorms");
+
+  // 410 marked gone in state; B did NOT get cooldown set.
+  assert.equal(JSON.parse(store.get("alerts/state/" + accessGone.token + ".json").value).gone, true);
+  assert.equal(JSON.parse(store.get("alerts/state/" + accessB.token + ".json").value).lastSentByPin, undefined);
+
+  // Third check: 5 minutes later, B recovers (no cooldown on 5xx), A is still on 6h cooldown, Gone is skipped.
+  bShouldFail = false;
+  delivered.length = 0;
+  const retryRun = await dispatchAlerts(env.SKY, liveSnapshot, resolvedVapid, {
+    now: darkNow + 5 * 60000,
+    mode: "test",
+    fetcher: mockFetcher,
+  });
+  assert.equal(retryRun.sent, 1);
+  assert.deepEqual(
+    delivered.map((d) => d.url),
+    [subB.subscription.endpoint],
+  );
+
+  // Fourth check: 5h59m after darkNow, A is still blocked by 6h cooldown.
+  delivered.length = 0;
+  const stillCooling = await dispatchAlerts(env.SKY, liveSnapshot, resolvedVapid, {
+    now: darkNow + 6 * 3600000 - 60000,
+    mode: "test",
+    fetcher: mockFetcher,
+  });
+  assert.equal(stillCooling.sent, 0);
+  assert.equal(delivered.length, 0);
+
+  // Fifth check: at +6h00m (with dark sky at 00:45 UTC), A fires again!
+  const sixHoursLater = darkNow + 6 * 3600000;
+  assert.ok(sun(57.07, -3.66, sixHoursLater) <= -18);
+  const afterCooldown = await dispatchAlerts(env.SKY, liveSnapshot, resolvedVapid, {
+    now: sixHoursLater,
+    mode: "test",
+    fetcher: mockFetcher,
+  });
+  assert.equal(afterCooldown.sent, 1);
+  assert.deepEqual(
+    delivered.map((d) => d.url),
+    [subA.subscription.endpoint],
+  );
+
+  // Revoke A via refund and verify at an astronomically dark eligible tick (next night, sun <= -18)
+  // that an active paid control (B) DOES receive a push while revoked A receives none!
+  await send("charge.refunded", { id: "ch_rev_a", payment_intent: "pi_test_disp_a", refunded: true });
+  const nextNightDark = darkNow + 24 * 3600000;
+  assert.ok(sun(57.07, -3.66, nextNightDark) <= -18, "revocation verification tick must be astronomically dark");
+  delivered.length = 0;
+  const afterRevoke = await dispatchAlerts(env.SKY, liveSnapshot, resolvedVapid, {
+    now: nextNightDark,
+    mode: "test",
+    fetcher: mockFetcher,
+  });
+  assert.equal(afterRevoke.sent, 1, "active control subscriber B must fire at the dark tick");
+  assert.deepEqual(
+    delivered.map((d) => d.url),
+    [subB.subscription.endpoint],
+  );
+  assert.equal(store.has("alerts/active/" + accessA.token + ".json"), false);
+});
+
+await test("dispatchAlerts prevents multi-pin revocation race, overlapping tick double-sends, stale 410s, and swallowed R2 failures", async (t) => {
+  const darkNow = Date.UTC(2026, 11, 28, 22, 15);
+  assert.ok(sun(57.07, -3.66, darkNow) <= -18);
+  assert.ok(sun(60.32, -1.25, darkNow) <= -18);
+  t.mock.method(Date, "now", () => darkNow);
+
+  const liveSnapshot = {
+    start: Date.UTC(2026, 11, 28, 22, 0),
+    mode: "live",
+    observed: new Date(darkNow).toISOString(),
+    kpObserved: darkNow,
+    metUpdated: darkNow,
+    kp: 5,
+    field: Array(81 * 39).fill(55),
+    places: [
+      { name: "Cairngorms", lat: 57.07, lon: -3.66, updated: darkNow, cloud: Array(49).fill(10) },
+      { name: "Shetland", lat: 60.32, lon: -1.25, updated: darkNow, cloud: Array(49).fill(10) },
+      { name: "Orkney", lat: 58.98, lon: -2.96, updated: darkNow, cloud: Array(49).fill(10) },
+    ],
+  };
+
+  // 0) Threshold boundaries: just outside aurora (minAurora - 1) and cloud (maxCloud + 1) MUST NOT fire, exact boundary fires.
+  {
+    const { env, send, register } = await payments();
+    const resolvedVapid = await resolveVapidConfig(env);
+    const subLowAurora = await makePushSubscriber("https://fcm.googleapis.com/fcm/send/bound-aurora-1111");
+    const subHighCloud = await makePushSubscriber("https://fcm.googleapis.com/fcm/send/bound-cloud-2222");
+    const subExact = await makePushSubscriber("https://fcm.googleapis.com/fcm/send/bound-exact-3333");
+    for (const [id, sub, aurora, cloud] of [
+      ["cs_test_bound_a", subLowAurora, 56, 25], // snapshot aurora=55 === minAurora - 1
+      ["cs_test_bound_c", subHighCloud, 30, 9], // snapshot cloud=10 === maxCloud + 1
+      ["cs_test_bound_ok", subExact, 55, 10], // exact inclusive match
+    ]) {
+      const { setupId } = await register(sub, { pins: ["57.07,-3.66"], aurora, cloud });
+      await send("checkout.session.completed", {
+        id,
+        metadata: { plan: "season_pass", setup_id: setupId },
+        currency: "gbp",
+        amount_total: 900,
+        mode: "payment",
+        payment_status: "paid",
+      });
+    }
+    const sentUrls = [];
+    const boundSummary = await dispatchAlerts(env.SKY, liveSnapshot, resolvedVapid, {
+      now: darkNow,
+      mode: "test",
+      fetcher: async (url) => {
+        sentUrls.push(String(url));
+        return new Response(null, { status: 201 });
+      },
+    });
+    assert.equal(boundSummary.sent, 1);
+    assert.deepEqual(sentUrls, [subExact.subscription.endpoint]);
+  }
+
+  // 1) Multi-pin single R2 write (staying within R2's 1-write/sec-per-key limit) + revocation during claim + mid-batch revocation.
+  {
+    const { env, send, register } = await payments();
+    const resolvedVapid = await resolveVapidConfig(env);
+    const sub3 = await makePushSubscriber("https://fcm.googleapis.com/fcm/send/three-pin-3333");
+    const { setupId } = await register(sub3, {
+      pins: ["57.07,-3.66", "60.32,-1.25", "58.98,-2.96"],
+      aurora: 30,
+      cloud: 25,
+    });
+    await send("checkout.session.completed", {
+      id: "cs_test_3pins",
+      metadata: { plan: "season_pass", setup_id: setupId },
+      currency: "gbp",
+      amount_total: 900,
+      mode: "payment",
+      payment_status: "paid",
+    });
+    let statePutCount = 0;
+    const origPut = env.SKY.put.bind(env.SKY);
+    env.SKY.put = async (key, ...args) => {
+      if (key.startsWith("alerts/state/")) statePutCount++;
+      return origPut(key, ...args);
+    };
+    const threePinSummary = await dispatchAlerts(env.SKY, liveSnapshot, resolvedVapid, {
+      now: darkNow,
+      mode: "test",
+      fetcher: async () => new Response(null, { status: 201 }),
+    });
+    assert.equal(threePinSummary.sent, 3);
+    assert.equal(statePutCount, 1, "3 matching pins succeeding with 2xx must write alerts/state once total");
+  }
+
+  // 1b) Revocation landing during the single claim write halts even pin 1 before transport.
+  {
+    const { env, send, register } = await payments();
+    const resolvedVapid = await resolveVapidConfig(env);
+    const sub = await makePushSubscriber("https://fcm.googleapis.com/fcm/send/claim-rev-4444");
+    const { setupId } = await register(sub, { pins: ["57.07,-3.66", "60.32,-1.25"], aurora: 30, cloud: 25 });
+    await send("checkout.session.completed", {
+      id: "cs_test_claim_rev",
+      metadata: { plan: "monthly_alerts", setup_id: setupId },
+      currency: "gbp",
+      amount_total: 500,
+      mode: "subscription",
+      payment_status: "paid",
+      subscription: "sub_test_claim_rev",
+    });
+    const origPut = env.SKY.put.bind(env.SKY);
+    env.SKY.put = async (key, ...args) => {
+      const res = await origPut(key, ...args);
+      if (key.startsWith("alerts/state/")) {
+        await send("customer.subscription.deleted", { id: "sub_test_claim_rev" });
+      }
+      return res;
+    };
+    let pushedDuringClaimRev = 0;
+    const claimRevSummary = await dispatchAlerts(env.SKY, liveSnapshot, resolvedVapid, {
+      now: darkNow,
+      mode: "test",
+      fetcher: async () => {
+        pushedDuringClaimRev++;
+        return new Response(null, { status: 201 });
+      },
+    });
+    assert.equal(pushedDuringClaimRev, 0, "revocation during claim write must stop push before transport");
+    assert.equal(claimRevSummary.sent, 0);
+  }
+
+  // 1c) Multi-pin revocation race: revocation during pin 1 halts pin 2.
+  {
+    const { env, send, register } = await payments();
+    const resolvedVapid = await resolveVapidConfig(env);
+    const sub = await makePushSubscriber("https://fcm.googleapis.com/fcm/send/multipin-1234");
+    const { setupId } = await register(sub, { pins: ["57.07,-3.66", "60.32,-1.25"], aurora: 30, cloud: 25 });
+    await send("checkout.session.completed", {
+      id: "cs_test_multipin",
+      metadata: { plan: "monthly_alerts", setup_id: setupId },
+      currency: "gbp",
+      amount_total: 500,
+      mode: "subscription",
+      payment_status: "paid",
+      subscription: "sub_test_multipin",
+    });
+    let sentCount = 0;
+    const summary = await dispatchAlerts(env.SKY, liveSnapshot, resolvedVapid, {
+      now: darkNow,
+      mode: "test",
+      fetcher: async () => {
+        sentCount++;
+        // Revoke subscription while pin 1 push is in flight.
+        await send("customer.subscription.deleted", { id: "sub_test_multipin" });
+        return new Response(null, { status: 201 });
+      },
+    });
+    assert.equal(sentCount, 1, "pin 2 must NOT send after mid-batch revocation");
+    assert.equal(summary.sent, 1);
+  }
+
+  // 2) Overlapping ticks cannot double-send the same pin.
+  {
+    const { env, send, register } = await payments();
+    const resolvedVapid = await resolveVapidConfig(env);
+    const sub = await makePushSubscriber("https://fcm.googleapis.com/fcm/send/overlap-5678");
+    const { setupId } = await register(sub, { pins: ["57.07,-3.66"], aurora: 30, cloud: 25 });
+    await send("checkout.session.completed", {
+      id: "cs_test_overlap",
+      metadata: { plan: "season_pass", setup_id: setupId },
+      currency: "gbp",
+      amount_total: 900,
+      mode: "payment",
+      payment_status: "paid",
+    });
+    let sendCount = 0;
+    const slowFetcher = async () => {
+      sendCount++;
+      await new Promise((r) => setTimeout(r, 15));
+      return new Response(null, { status: 201 });
+    };
+    const [r1, r2] = await Promise.all([
+      dispatchAlerts(env.SKY, liveSnapshot, resolvedVapid, { now: darkNow, mode: "test", fetcher: slowFetcher }),
+      dispatchAlerts(env.SKY, liveSnapshot, resolvedVapid, { now: darkNow, mode: "test", fetcher: slowFetcher }),
+    ]);
+    assert.equal(sendCount, 1, "overlapping ticks must only send once");
+    assert.equal(r1.sent + r2.sent, 1);
+  }
+
+  // 3) Concurrent reconnects use unique UUID generations + ETag CAS, and stale 410 cannot disable newer browser subscription.
+  {
+    const { env, store, send, lookup, register } = await payments();
+    const resolvedVapid = await resolveVapidConfig(env);
+    const oldSub = await makePushSubscriber("https://fcm.googleapis.com/fcm/send/stale-old-aaaa");
+    const freshSubA = await makePushSubscriber("https://updates.push.services.mozilla.com/wpush/v2/stale-new-bbbb");
+    const freshSubB = await makePushSubscriber("https://push.services.mozilla.com/wpush/v2/stale-new-cccc");
+    const { setupId } = await register(oldSub, { pins: ["57.07,-3.66"], aurora: 30, cloud: 25 });
+    await send("checkout.session.completed", {
+      id: "cs_test_stale410",
+      metadata: { plan: "season_pass", setup_id: setupId },
+      currency: "gbp",
+      amount_total: 900,
+      mode: "payment",
+      payment_status: "paid",
+    });
+    const access = await lookup("session_id=cs_test_stale410");
+    const initialGen = JSON.parse(store.get("alerts/active/" + access.token + ".json").value).subscriptionVersion;
+    assert.match(initialGen, /^[0-9a-f-]{36}$/i);
+
+    await dispatchAlerts(env.SKY, liveSnapshot, resolvedVapid, {
+      now: darkNow,
+      mode: "test",
+      cleanupRetryDelayMs: 0,
+      fetcher: async () => {
+        // Two concurrent reconnects race while the old endpoint returns 410.
+        const [updA, updB] = await Promise.all([
+          post({ token: access.token, subscription: freshSubA.subscription }, env, "/api/alerts/update-push"),
+          post({ token: access.token, subscription: freshSubB.subscription }, env, "/api/alerts/update-push"),
+        ]);
+        assert.equal(updA.status, 200);
+        assert.equal(updB.status, 200);
+        return new Response(null, { status: 410 });
+      },
+    });
+    const finalAlert = JSON.parse(store.get("alerts/active/" + access.token + ".json").value);
+    assert.notEqual(finalAlert.subscriptionVersion, initialGen);
+    assert.match(finalAlert.subscriptionVersion, /^[0-9a-f-]{36}$/i);
+    assert.equal((await lookup("token=" + access.token)).pushGone, false, "stale 410 must not mark new version gone");
+    const deliveredFresh = [];
+    const nextRun = await dispatchAlerts(env.SKY, liveSnapshot, resolvedVapid, {
+      now: darkNow + 5 * 60000,
+      mode: "test",
+      fetcher: async (url) => {
+        deliveredFresh.push(url);
+        return new Response(null, { status: 201 });
+      },
+    });
+    assert.equal(nextRun.sent, 1);
+    assert.deepEqual(deliveredFresh, [finalAlert.subscription.endpoint]);
+  }
+
+  // 4) Cleanup write failure after 2xx preserves pin 1 cooldown and counts/logs failure; unreadable state fails closed.
+  {
+    const { env, store, send, lookup, register } = await payments();
+    const resolvedVapid = await resolveVapidConfig(env);
+    const sub = await makePushSubscriber("https://fcm.googleapis.com/fcm/send/cleanup-fail-9999");
+    const { setupId } = await register(sub, { pins: ["57.07,-3.66", "60.32,-1.25"], aurora: 30, cloud: 25 });
+    await send("checkout.session.completed", {
+      id: "cs_test_cleanup_fail",
+      metadata: { plan: "season_pass", setup_id: setupId },
+      currency: "gbp",
+      amount_total: 900,
+      mode: "payment",
+      payment_status: "paid",
+    });
+    const access = await lookup("session_id=cs_test_cleanup_fail");
+    const errorLogs = [];
+    t.mock.method(console, "error", (...args) => errorLogs.push(args.join(" ")));
+    let statePuts = 0;
+    const origPut = env.SKY.put.bind(env.SKY);
+    env.SKY.put = async (key, ...args) => {
+      if (key.startsWith("alerts/state/")) {
+        statePuts++;
+        if (statePuts >= 2) throw new Error("r2 cleanup write 429");
+      }
+      return origPut(key, ...args);
+    };
+    let pushCall = 0;
+    const cleanupFailSummary = await dispatchAlerts(env.SKY, liveSnapshot, resolvedVapid, {
+      now: darkNow,
+      mode: "test",
+      cleanupRetryDelayMs: 0,
+      fetcher: async () => {
+        pushCall++;
+        // Pin 1 succeeds (201), Pin 2 fails transiently (503) -> triggers follow-up cleanup write which fails.
+        return new Response(null, { status: pushCall === 1 ? 201 : 503 });
+      },
+    });
+    assert.equal(cleanupFailSummary.sent, 1);
+    assert.ok(cleanupFailSummary.failed >= 2, "must count both push failure and cleanup write failure");
+    assert.ok(errorLogs.some((line) => line.includes("alerts.dispatch.state_cleanup_failed")));
+    // Pin 1 stayed on 6h cooldown in R2 (does not spam on next tick).
+    const savedState = JSON.parse(store.get("alerts/state/" + access.token + ".json").value);
+    assert.equal(savedState.lastSentByPin["57.07,-3.66"], darkNow);
+
+    // Corrupted / unreadable alerts/state body fails closed on BOTH dispatchAlerts and sendTestAlert!
+    env.SKY.put = origPut;
+    await env.SKY.put("alerts/state/" + access.token + ".json", "{corrupted-json");
+    let corruptPushes = 0;
+    const corruptSummary = await dispatchAlerts(env.SKY, liveSnapshot, resolvedVapid, {
+      now: darkNow + 7 * 3600000,
+      mode: "test",
+      fetcher: async () => {
+        corruptPushes++;
+        return new Response(null, { status: 201 });
+      },
+    });
+    assert.equal(corruptPushes, 0, "corrupted alert state must fail closed");
+    assert.equal(corruptSummary.failed, 1);
+    assert.equal((await post({ token: access.token }, env, "/api/alerts/test")).status, 503);
+  }
+});
+
+await test("worker.scheduled dispatches real Web Push alerts in test and live modes and halts when not ready", async (t) => {
+  const darkTime = Date.UTC(2026, 11, 28, 22, 15);
+  const hourStart = Date.UTC(2026, 11, 28, 22, 0);
+  t.mock.method(Date, "now", () => darkTime);
+
+  let activeEndpoints = new Set();
+  let activePushed = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const href = String(url);
+    const isoTime = new Date(darkTime).toISOString();
+    if (activeEndpoints.has(href)) {
+      activePushed.push({ href, init });
+      return new Response(null, { status: 201 });
+    }
+    if (href.includes("ovation"))
+      return Response.json({
+        "Observation Time": isoTime,
+        "Forecast Time": new Date(darkTime + 45 * 60000).toISOString(),
+        coordinates: Array.from({ length: 81 * 39 }, (_, i) => [
+          ((i % 81) - 35 + 360) % 360,
+          40 + Math.floor(i / 81),
+          50,
+        ]),
+      });
+    if (href.includes("planetary")) return Response.json([{ estimated_kp: 5, time_tag: isoTime }]);
+    if (href.includes("rtsw_mag")) return Response.json([{ time_tag: isoTime, bz_gsm: -6, source: "ACE" }]);
+    if (href.includes("rtsw_wind"))
+      return Response.json([{ time_tag: isoTime, proton_speed: 450, proton_density: 4.2, source: "DSCOVR" }]);
+    return Response.json({
+      properties: {
+        meta: { updated_at: isoTime },
+        timeseries: Array.from({ length: 49 }, (_, h) => ({
+          time: new Date(hourStart + h * H).toISOString(),
+          data: { instant: { details: { cloud_area_fraction: 8 } } },
+        })),
+      },
+    });
+  });
+
+  // 1) Test-mode scheduled dispatch succeeds.
+  {
+    const { env, send, register } = await payments();
+    const sub = await makePushSubscriber("https://fcm.googleapis.com/fcm/send/scheduled-user-88aa");
+    const { setupId } = await register(sub, { pins: ["57.07,-3.66"], aurora: 35, cloud: 20 });
+    await send("checkout.session.completed", {
+      id: "cs_test_sched_1",
+      metadata: { plan: "season_pass", setup_id: setupId },
+      currency: "gbp",
+      amount_total: 900,
+      mode: "payment",
+      payment_status: "paid",
+    });
+    activeEndpoints = new Set([sub.subscription.endpoint]);
+    activePushed = [];
+    await worker.scheduled({}, env);
+    assert.equal(activePushed.length, 1);
+    const decrypted = await decryptRfc8291(activePushed[0].init.body, sub);
+    assert.match(decrypted.title, /Cairngorms/);
+    assert.match(decrypted.body, /50% aurora.*8% cloud/);
+  }
+
+  // 2) Live-mode scheduled dispatch works when BOTH STRIPE_SECRET_KEY (sk_live_) and STRIPE_TEST_SECRET_KEY are set.
+  {
+    const { env, send, register } = await payments({ STRIPE_SECRET_KEY: "sk_live_" + crypto.randomUUID() });
+    const liveSub = await makePushSubscriber("https://fcm.googleapis.com/fcm/send/scheduled-live-99bb");
+    const { setupId } = await register(liveSub, { pins: ["57.07,-3.66"], aurora: 35, cloud: 20 });
+    assert.equal(
+      (
+        await send(
+          "checkout.session.completed",
+          {
+            id: "cs_live_sched_1",
+            metadata: { plan: "season_pass", setup_id: setupId },
+            currency: "gbp",
+            amount_total: 900,
+            mode: "payment",
+            payment_status: "paid",
+          },
+          { livemode: true },
+        )
+      ).status,
+      200,
+    );
+    activeEndpoints = new Set([liveSub.subscription.endpoint]);
+    activePushed = [];
+    await worker.scheduled({}, env);
+    assert.equal(activePushed.length, 1);
+    assert.equal(activePushed[0].href, liveSub.subscription.endpoint);
+  }
+
+  // 3) Each readiness failure is tested against a FRESH eligible (non-cooldown) subscriber and halts dispatch.
+  for (const mutate of [
+    (e) => {
+      delete e.STRIPE_TEST_SECRET_KEY;
+    },
+    (e) => {
+      e.STRIPE_SECRET_KEY = "not_a_stripe_key";
+    },
+    (e) => {
+      delete e.STRIPE_WEBHOOK_SECRET;
+    },
+    (e) => {
+      delete e.VAPID_PRIVATE_KEY;
+    },
+  ]) {
+    const { env, send, register } = await payments();
+    const freshSub = await makePushSubscriber("https://fcm.googleapis.com/fcm/send/sched-unready-77cc");
+    const { setupId } = await register(freshSub, { pins: ["57.07,-3.66"], aurora: 35, cloud: 20 });
+    await send("checkout.session.completed", {
+      id: "cs_test_sched_unready",
+      metadata: { plan: "season_pass", setup_id: setupId },
+      currency: "gbp",
+      amount_total: 900,
+      mode: "payment",
+      payment_status: "paid",
+    });
+    const brokenEnv = { ...env };
+    mutate(brokenEnv);
+    activeEndpoints = new Set([freshSub.subscription.endpoint]);
+    activePushed = [];
+    await worker.scheduled({}, brokenEnv);
+    assert.equal(activePushed.length, 0, "fresh eligible subscriber must not fire when readiness is incomplete");
+  }
 });
 await test("social preview tags, 1200x630 PNG card and favicon", async () => {
   const origin = "https://clearsky-aurora.matthewjohnston89.workers.dev";
@@ -1182,135 +2796,6 @@ await test("report night boundaries follow 23 and 25 hour UK clock-change nights
   clock = Date.UTC(2027, 9, 30, 16);
   const autumn = await (await report("/tonight/edinburgh?hour=" + (clock + 19 * H), "GET", "live", readings)).text();
   assert.match(autumn, /<h1>Can I see the Northern Lights from Edinburgh tonight\?<\/h1>/);
-});
-
-await test("waitlist persists normalized emails in R2 without calling Stripe", async (t) => {
-  let now = start;
-  t.mock.method(Date, "now", () => now);
-  const network = t.mock.method(globalThis, "fetch", async () => {
-    throw Error("waitlist must not make outbound network calls");
-  });
-  const store = new Map();
-  const env = {
-    STRIPE_TEST_SECRET_KEY: "sk_test_" + crypto.randomUUID(),
-    STRIPE_SECRET_KEY: "rk_live_" + crypto.randomUUID(),
-    STRIPE_WEBHOOK_SECRET: crypto.randomUUID(),
-    SKY: {
-      async put(key, value, options) {
-        if (options?.onlyIf instanceof Headers && options.onlyIf.get("if-none-match") === "*" && store.has(key))
-          return null;
-        store.set(key, { value, httpMetadata: options?.httpMetadata });
-        return { key };
-      },
-    },
-  };
-  const submit = (body, headers = { "Content-Type": "application/json" }, targetEnv = env) =>
-    worker.fetch(
-      new Request(origin + "/api/waitlist", {
-        method: "POST",
-        headers,
-        body: typeof body === "string" ? body : JSON.stringify(body),
-      }),
-      targetEnv,
-    );
-
-  const methodNotAllowed = await worker.fetch(new Request(origin + "/api/waitlist", { method: "GET" }), env);
-  assert.equal(methodNotAllowed.status, 405);
-  assert.equal(methodNotAllowed.headers.get("allow"), "POST");
-  assert.equal((await submit({ email: "a@example.com" }, { "Content-Type": "text/plain" })).status, 415);
-  assert.equal((await submit("not json")).status, 400);
-  assert.equal((await submit({ email: "a@example.com", pad: "x".repeat(4200) })).status, 413);
-  for (const invalid of [undefined, "", "person", "person@localhost", "a".repeat(250) + "@example.com"]) {
-    assert.equal((await submit({ email: invalid })).status, 400);
-  }
-  // Cross-origin and cross-site requests are rejected without writing to R2.
-  assert.equal(
-    (await submit({ email: "a@example.com" }, { "Content-Type": "application/json", Origin: "https://evil.example" }))
-      .status,
-    403,
-  );
-  assert.equal(
-    (await submit({ email: "a@example.com" }, { "Content-Type": "application/json", "Sec-Fetch-Site": "cross-site" }))
-      .status,
-    403,
-  );
-  assert.equal(store.size, 0);
-
-  const first = await submit(
-    { email: "  Aurora.Watcher+UK@Example.COM " },
-    { "Content-Type": "application/json", Origin: origin, "Sec-Fetch-Site": "same-origin" },
-  );
-  assert.equal(first.status, 200);
-  assert.match(first.headers.get("cache-control"), /no-store/);
-  assert.equal(first.headers.get("referrer-policy"), "no-referrer");
-  assert.deepEqual(await first.json(), { ok: true });
-  assert.equal(store.size, 1);
-  const [[key, stored]] = [...store.entries()];
-  assert.match(key, /^waitlist\/[0-9a-f]{64}\.json$/);
-  assert.equal(stored.httpMetadata?.contentType, "application/json");
-  const record = JSON.parse(stored.value);
-  assert.equal(record.email, "aurora.watcher+uk@example.com");
-  assert.equal(record.createdAt, new Date(start).toISOString());
-
-  // Duplicate submission is idempotent and preserves the first record.
-  now += 60000;
-  const duplicate = await submit({ email: "aurora.watcher+uk@example.com" });
-  assert.equal(duplicate.status, 200);
-  assert.deepEqual(await duplicate.json(), { ok: true });
-  assert.equal(store.size, 1);
-  assert.equal(JSON.parse(store.get(key).value).createdAt, record.createdAt);
-
-  // Per-IP rate limiting blocks abusive bursts with 429 + Retry-After before touching R2.
-  const counts = new Map();
-  const limitedEnv = {
-    ...env,
-    WAITLIST_LIMITER: {
-      async limit({ key: limitKey }) {
-        const next = (counts.get(limitKey) ?? 0) + 1;
-        counts.set(limitKey, next);
-        return { success: next <= 2 };
-      },
-    },
-  };
-  const fromIp = (ip, email) =>
-    submit({ email }, { "Content-Type": "application/json", "CF-Connecting-IP": ip }, limitedEnv);
-  assert.equal((await fromIp("203.0.113.10", "one@example.com")).status, 200);
-  assert.equal((await fromIp("203.0.113.10", "two@example.com")).status, 200);
-  const storeCountBeforeLimit = store.size;
-  const blocked = await fromIp("203.0.113.10", "three@example.com");
-  assert.equal(blocked.status, 429);
-  assert.equal(blocked.headers.get("retry-after"), "60");
-  assert.match(blocked.headers.get("cache-control"), /no-store/);
-  assert.match((await blocked.json()).error, /too many attempts/i);
-  assert.equal(store.size, storeCountBeforeLimit);
-  assert.equal((await fromIp("203.0.113.11", "four@example.com")).status, 200);
-  assert.equal(counts.get("waitlist:203.0.113.10"), 3);
-  assert.equal(counts.get("waitlist:203.0.113.11"), 1);
-
-  // Rate limiter runtime error fails safely with 503 and does not write to R2.
-  const brokenLimiter = await submit({ email: "five@example.com" }, undefined, {
-    ...env,
-    WAITLIST_LIMITER: {
-      async limit() {
-        throw Error("limiter unavailable");
-      },
-    },
-  });
-  assert.equal(brokenLimiter.status, 503);
-  assert.doesNotMatch(await brokenLimiter.text(), /limiter unavailable/);
-
-  // Missing or failing R2 bucket returns 503 safely.
-  assert.equal((await submit({ email: "other@example.com" }, undefined, {})).status, 503);
-  const failing = await submit({ email: "other@example.com" }, undefined, {
-    SKY: {
-      async put() {
-        throw Error("r2 outage");
-      },
-    },
-  });
-  assert.equal(failing.status, 503);
-  assert.doesNotMatch(await failing.text(), /r2 outage/);
-  assert.equal(network.mock.callCount(), 0);
 });
 
 await test("terrain downloads separately from the map script", async () => {

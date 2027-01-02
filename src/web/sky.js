@@ -13,7 +13,7 @@ export const date = (t) => day.format(t);
 export const time = (t) => clock.format(t) + (summer(t) ? " BST" : " GMT");
 export const stamp = (t) => date(t) + " " + time(t);
 const rad = Math.PI / 180;
-function sun(lat, lon, date) {
+export function sun(lat, lon, date) {
   const d = date / 86400000 - 10957.5;
   const anomaly = rad * (357.529 + 0.98560028 * d);
   const ecliptic = rad * (280.459 + 0.98564736 * d + 1.915 * Math.sin(anomaly) + 0.02 * Math.sin(2 * anomaly));

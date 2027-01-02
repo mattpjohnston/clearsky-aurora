@@ -109,9 +109,9 @@ async function checkReports(browser) {
   assert.equal(await page.evaluate(() => document.documentElement.scrollHeight), 844);
   await page.goBack();
   await page.getByRole("link", { name: "Alerts" }).click();
-  await page.getByRole("heading", { name: "Alerts waitlist", exact: true }).waitFor();
-  assert.ok(await page.locator("#waitlistEmail").isVisible());
-  assert.match(await page.locator("#waitlist").innerText(), /not live yet.*no charge/is);
+  await page.getByRole("heading", { name: "Clear-sky alerts", exact: true }).waitFor();
+  assert.ok(await page.locator("#deliveryAddress").isVisible());
+  assert.ok(await page.locator("#enablePush").isVisible());
   await page.close();
   return responses;
 }
@@ -580,18 +580,9 @@ try {
     await button("Play").click();
     await button("Pause").click();
     await button("Alerts").click();
-    await page.getByRole("heading", { name: "Alerts waitlist", exact: true }).waitFor();
-    const waitlistCopy = await page.locator("#waitlist").innerText();
-    assert.match(waitlistCopy, /not live yet/i);
-    assert.match(waitlistCopy, /no charge/i);
-    assert.doesNotMatch(waitlistCopy, /continue to pay|checkout|stripe|£\s*\d+/i);
-    await page.locator("#waitlistEmail").fill("not-an-email");
-    await button("Join free waitlist").click();
-    assert.equal(await page.locator("#waitlistEmail").getAttribute("aria-invalid"), "true");
-    assert.match(await page.locator("#waitlistError").innerText(), /valid email/i);
-    await page.locator("#waitlistEmail").fill("person@example.com");
-    await button("Join free waitlist").click();
-    await page.getByText(/on the waitlist.*no charge/i).waitFor();
+    await page.getByRole("heading", { name: "Clear-sky alerts", exact: true }).waitFor();
+    assert.ok(await page.locator("#deliveryAddress").isVisible());
+    assert.ok(await page.locator("#enablePush").isVisible());
     await check();
     await page.keyboard.press("Escape");
     const now = Date.UTC(2026, 11, 28, 22);

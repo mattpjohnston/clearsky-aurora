@@ -70,4 +70,4 @@ Lead with the viewing verdict. Show the oldest sample age once and name the feed
 
 Draw straight segments between consecutive aurora and cloud observations. Mark only isolated observations and the selected hour with squares. Shade darkness and distinguish clear, dark hours with neutral bands and a crisp top edge rather than green, so green on the map and chart means aurora only. Show moon illumination as a reading only. Let the slider move by keyboard as well as touch. Respect reduced motion and keep the current sample visible when playback stops.
 
-Keep map header controls and playback neutral, with Alerts quieter than Find a place while alerts remain a waitlist. Use a single filled submit action in each form and return focus to the opener on dismissal.
+Keep map header controls and playback neutral, with Alerts quieter than Find a place. Use a single filled submit action in each form and return focus to the opener on dismissal.

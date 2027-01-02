@@ -184,6 +184,12 @@ button:active {
 .primary:hover {
   background: color-mix(in srgb, var(--primary) 82%, white);
 }
+.primary:disabled {
+  background: var(--hover);
+  color: var(--muted);
+  border: var(--hair) solid var(--line);
+  cursor: not-allowed;
+}
 svg {
   width: var(--icon);
   height: var(--icon);
@@ -543,6 +549,8 @@ dialog {
 #cloudLayers,
 .metrics b,
 dd,
+#pins code,
+#accessDelivery,
 input[type="number"] {
   font-family: var(--mono);
   font-weight: var(--normal);
@@ -730,7 +738,8 @@ label {
   display: block;
   margin: var(--md) 0;
 }
-#options label {
+#options label,
+#pins label {
   display: flex;
   align-items: center;
   min-height: var(--target);
@@ -744,33 +753,70 @@ input[type="checkbox"] {
   height: var(--icon);
   margin: 0;
 }
-#waitlist .field {
-  margin-block: var(--lg);
+#pins code {
+  font-size: var(--small);
+  color: var(--subtle);
+  margin-left: auto;
 }
-#waitlist label {
+#payment .field {
+  margin-block: var(--md);
+}
+#payment .field > label,
+.plan-head label {
   margin: 0;
   font-weight: var(--medium);
 }
-#waitlist .hint {
+#payment .hint {
   display: block;
   color: var(--subtle);
   font-size: var(--caption);
   margin-top: var(--xs);
 }
-#waitlistEmail {
+.plan-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--sm);
+  flex-wrap: wrap;
+}
+.test-note {
+  color: var(--warning);
+  font-size: var(--caption);
+  font-weight: var(--medium);
+}
+#enablePush {
+  width: 100%;
+  margin-top: var(--sm);
+  border-color: var(--control-line);
+}
+#deliveryAddress {
   margin-top: var(--sm);
 }
-#waitlistEmail:user-invalid,
-#waitlistEmail[aria-invalid="true"] {
+#deliveryAddress[aria-invalid="true"],
+#payment input[aria-invalid="true"] {
   border-color: var(--warning);
 }
-#waitlistError {
+#deliveryStatus {
   color: var(--warning);
   font-size: var(--caption);
   margin: var(--xs) 0 0;
 }
-#waitlistError:empty {
+#deliveryStatus.pending {
+  color: var(--subtle);
+}
+#deliveryStatus.confirmed {
+  color: var(--primary);
+}
+#deliveryStatus:empty {
   display: none;
+}
+#accessDelivery {
+  font-size: var(--caption);
+  color: var(--text);
+}
+#access button {
+  width: 100%;
+  margin-top: var(--sm);
 }
 #searchMessage {
   grid-column: 1/-1;
@@ -830,7 +876,7 @@ input[type="checkbox"] {
   font-size: var(--body);
 }
 #gps,
-#joinWaitlist {
+#pay {
   width: 100%;
 }
 #message {
