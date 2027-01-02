@@ -271,9 +271,72 @@ async function checkCurrentHourReport(browser) {
   await page.waitForURL((url) => url.pathname === "/tonight/edinburgh" && url.searchParams.get("hour") === current);
   assert.equal(await page.locator(".answer").evaluate((node) => node.firstChild.textContent), "Not fully dark");
   assert.equal(await page.getByText("Cloud opacity", { exact: true }).locator("+ dd").innerText(), "70%");
+
+  await page.goto(origin + "/?spot=edinburgh&hour=" + current);
+  await page.locator("#markers button").first().waitFor();
+  const slider = page.getByRole("slider");
+  assert.equal(await slider.inputValue(), "0");
+  assert.equal(new URL(page.url()).searchParams.get("hour"), current);
+  await slider.press("Home");
+  assert.equal(new URL(page.url()).searchParams.has("hour"), false);
+  assert.equal(await page.getByRole("link", { name: "Full report" }).getAttribute("href"), "/tonight/edinburgh");
+
+  await page.goto(origin + "/?spot=edinburgh&hour=" + current);
+  await page.locator("#markers button").first().waitFor();
+  assert.equal(new URL(page.url()).searchParams.get("hour"), current);
+  await page.getByRole("slider").click({ position: { x: 1, y: 20 } });
+  assert.equal(new URL(page.url()).searchParams.has("hour"), false);
+  assert.equal(await page.getByRole("link", { name: "Full report" }).getAttribute("href"), "/tonight/edinburgh");
   assert.deepEqual(errors, []);
   await page.close();
   console.log("Current-hour report link round trip passed");
+}
+
+async function checkHourZeroWithoutSpot(browser) {
+  const now = Date.UTC(2027, 0, 1, 16);
+  const readings = {
+    field: Array(3159).fill(42),
+    places: [{ name: "Edinburgh", lat: 55.95, lon: -3.19, cloud: Array(49).fill(40), updated: now - 2 * 60000 }],
+  };
+  mock.timers.enable({ apis: ["Date"], now });
+  let homeHtml;
+  try {
+    homeHtml = await (await report("/?hour=0", "GET", "live", readings)).text();
+  } finally {
+    mock.timers.reset();
+  }
+  const data = {
+    start: now,
+    mode: "live",
+    observed: new Date(now - 4 * 60000).toISOString(),
+    kpObserved: now - 2 * 60000,
+    metUpdated: now - 12 * 60000,
+    windObserved: now - 30000,
+    source: "SOLAR1",
+    kp: 2.67,
+    field: Array(3159).fill(42),
+    places: [{ name: "Edinburgh", lat: 55.95, lon: -3.19, cloud: Array(49).fill(40), updated: now - 2 * 60000 }],
+  };
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.clock.setFixedTime(now);
+  await page.route(
+    (url) =>
+      url.origin === origin &&
+      url.pathname === "/" &&
+      !url.searchParams.has("spot") &&
+      url.searchParams.get("hour") === "0",
+    (route) => route.fulfill({ contentType: "text/html; charset=utf-8", body: homeHtml }),
+  );
+  await page.route("**/api/grid", (route) => route.fulfill({ json: data }));
+  await page.route("**/api/bz", (route) => route.fulfill({ json: {} }));
+  await page.goto(origin + "/?hour=0");
+  await page.locator("#markers button").first().waitFor();
+  assert.equal(new URL(page.url()).searchParams.get("hour"), String(now));
+  assert.deepEqual(errors, []);
+  await page.close();
+  console.log("Hour zero link normalises without a spot");
 }
 
 async function checkTimelineReportLink(browser) {
@@ -384,6 +447,7 @@ try {
   const reports = await checkReports(browser);
   await checkReportHour(browser);
   await checkCurrentHourReport(browser);
+  await checkHourZeroWithoutSpot(browser);
   await checkTimelineReportLink(browser);
   await checkFirstPaint(browser);
   await polish(browser, origin);

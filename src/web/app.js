@@ -383,7 +383,10 @@ function setChartPointer(left, right) {
     const fraction = Math.max(0, Math.min(1, (position - left) / (right - left)));
     const stamp = series[0].time + fraction * (series.at(-1).time - series[0].time);
     const index = series.findIndex((row, i) => i === series.length - 1 || stamp < (row.time + series[i + 1].time) / 2);
-    if (index === Number(slider.value)) return;
+    if (index === Number(slider.value)) {
+      if (index === 0 && !state.replay && state.hourChosen) setHour(0);
+      return;
+    }
     slider.value = index;
     slider.dispatchEvent(new Event("input"));
   };
@@ -908,13 +911,19 @@ el("play").onclick = () => {
     if (!state.replay) writeView();
   }, 680);
 };
-el("hour").oninput = () => {
+function setHour(h) {
   stop();
-  state.h = +el("hour").value;
-  state.hourChosen = state.h > 0;
+  state.h = h;
+  state.hourChosen = h > 0;
   scrub();
   writeView();
-};
+}
+el("hour").oninput = () => setHour(+el("hour").value);
+el("hour").addEventListener("keydown", (event) => {
+  if (event.key !== "Home") return;
+  event.preventDefault();
+  setHour(0);
+});
 function archiveMessage(message) {
   el("archive").hidden = !message;
   set("archive", message);
@@ -1008,7 +1017,7 @@ function restoreView() {
   else if (!el("details").hidden) overviewView();
   else {
     update();
-    if (h && !slug) writeView();
+    if (state.hourChosen && !slug) writeView();
   }
   if (!pin && (slug != null || point.has("lat") || point.has("lon"))) {
     el("locate").click();

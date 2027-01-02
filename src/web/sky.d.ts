@@ -19,7 +19,11 @@ type Outlook = { label: string; location: Location; night: [number, number] | nu
   | { clear: Reading; pin: Location; title: string }
   | { clear?: never; pin?: never; title?: never }
 );
-export function placeOutlook(data: Snapshot, pin: Location): Outlook & { peak?: never; summary?: never };
+export function placeOutlook(
+  data: Snapshot,
+  pin: Location,
+  start?: number,
+): Outlook & { peak?: never; summary?: never };
 export function linkedPlace(params: URLSearchParams): Location | undefined;
 export function linkedHour(params: URLSearchParams, start: number, remaining?: number): number | null;
 export function verdict(row: Reading): string;

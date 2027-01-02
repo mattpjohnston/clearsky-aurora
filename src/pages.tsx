@@ -477,16 +477,38 @@ function report(data: Snapshot, place: Location | undefined, name: string | unde
   const selectedHour = parsedHour != null && (params.get("hour") ?? "").trim() !== "";
   const isoHour = selectedHour && isIsoHour(params.get("hour"));
   const hour = parsedHour ?? 0;
-  const { hours, noon } = nightPeriod(start);
-  const result = place ? placeOutlook(data, place) : ukOutlook(data);
+  const tonight = nightPeriod(start);
+  const tonightEnd = start + tonight.hours * H;
+  const selectedTime = selectedHour ? start + hour * H : null;
+  const selectedOutsideTonight = selectedTime != null && (selectedTime < tonight.noon || selectedTime >= tonightEnd);
+  let night = { noon: tonight.noon, end: tonightEnd };
+  let useSelectedNight = false;
+  if (place && selectedTime != null && selectedOutsideTonight) {
+    const candidate = nightPeriod(selectedTime);
+    const end = selectedTime + candidate.hours * H;
+    if (candidate.noon >= start && end <= start + 48 * H) {
+      night = { noon: candidate.noon, end };
+      useSelectedNight = true;
+    }
+  }
+  const result = place
+    ? placeOutlook(data, place, useSelectedNight && selectedTime != null ? selectedTime : start)
+    : ukOutlook(data);
   const pin = result.location;
   const now = read(data, pin.lat, pin.lon, hour, false);
-  const selectedTime = selectedHour ? now.time : null;
-  const selectedOutsideTonight = selectedTime != null && (selectedTime < noon || selectedTime >= noon + 24 * H);
-  const rows = Array.from({ length: hours }, (_, i) => read(data, pin.lat, pin.lon, i, false)).filter(
-    (row) => row.time >= noon && row.dark > 0,
-  );
+  const rows = [];
+  for (let h = 0; h <= 48; h++) {
+    const t = start + h * H;
+    if (t < night.noon || t >= night.end) continue;
+    const row = read(data, pin.lat, pin.lon, h, false);
+    if (row.dark > 0) rows.push(row);
+  }
   const dark = result.night;
+  const nightIsTonight = night.noon === tonight.noon;
+  const nightScope = nightIsTonight ? "tonight, " + date(night.noon) : "for the night of " + date(night.noon);
+  const nightCaption = nightIsTonight
+    ? "For tonight, " + date(night.noon) + "."
+    : "For the night of " + date(night.noon) + ".";
   const status = freshness(data, Date.now(), data.windObserved ?? Infinity);
   const feeds = sources(data, pin);
   const answerLabel = place && selectedHour ? (now.dark < 1 ? "Not fully dark" : verdict(now)) : result.label;
@@ -552,10 +574,10 @@ function report(data: Snapshot, place: Location | undefined, name: string | unde
           ))}
         </dl>
         <p>
-          Astronomical darkness{" "}
-          {dark && dark[0] < start + hours * H ? (
+          Astronomical darkness {nightScope}{" "}
+          {dark && dark[0] < night.end ? (
             <time>
-              {time(dark[0])} to {time(Math.min(dark[1], start + hours * H))}
+              {time(dark[0])} to {time(Math.min(dark[1], night.end))}
             </time>
           ) : (
             "does not occur in this period."
@@ -564,8 +586,9 @@ function report(data: Snapshot, place: Location | undefined, name: string | unde
       </section>
       <section>
         <h2>Cloud and darkness outlook</h2>
+        <p>{nightCaption}</p>
         {rows.length === 0 ? (
-          <p>No twilight or darkness remains tonight.</p>
+          <p>No twilight or darkness remains {nightScope}.</p>
         ) : (
           <>
             <p>
@@ -641,7 +664,9 @@ function documentPage(path: string, data: Snapshot, place: Location | undefined,
             <h1>{title}</h1>
             {invalidHour && (
               <p class="late" role="status">
-                The linked hour is unavailable. Showing the default outlook instead.
+                {outlook
+                  ? "The linked hour is unavailable. Showing the default outlook instead."
+                  : "The linked hour is unavailable."}
               </p>
             )}
             {outlook?.body ?? <p class="answer">{unavailable}</p>}
