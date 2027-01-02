@@ -48,6 +48,8 @@ await test("the map and checkout returns serve working entry points", async () =
     assert.match(page, /id="waitlist"/);
     assert.match(page, /not live yet/i);
     assert.match(page, /no charge/i);
+    assert.match(page, /store your email only to notify you when clear-sky alerts launch/i);
+    assert.doesNotMatch(page, /capshock/i);
     assert.doesNotMatch(page, /id="payment"|id="pay"|Continue to pay/);
     assert.doesNotMatch(page, /id="alerts"[^>]*class="[^"]*\bprimary\b/);
   }
@@ -1071,9 +1073,23 @@ await test("waitlist persists normalized emails in R2 without calling Stripe", a
   for (const invalid of [undefined, "", "person", "person@localhost", "a".repeat(250) + "@example.com"]) {
     assert.equal((await submit({ email: invalid })).status, 400);
   }
+  // Cross-origin and cross-site requests are rejected without writing to R2.
+  assert.equal(
+    (await submit({ email: "a@example.com" }, { "Content-Type": "application/json", Origin: "https://evil.example" }))
+      .status,
+    403,
+  );
+  assert.equal(
+    (await submit({ email: "a@example.com" }, { "Content-Type": "application/json", "Sec-Fetch-Site": "cross-site" }))
+      .status,
+    403,
+  );
   assert.equal(store.size, 0);
 
-  const first = await submit({ email: "  Aurora.Watcher+UK@Example.COM " });
+  const first = await submit(
+    { email: "  Aurora.Watcher+UK@Example.COM " },
+    { "Content-Type": "application/json", Origin: origin, "Sec-Fetch-Site": "same-origin" },
+  );
   assert.equal(first.status, 200);
   assert.match(first.headers.get("cache-control"), /no-store/);
   assert.equal(first.headers.get("referrer-policy"), "no-referrer");
@@ -1093,6 +1109,45 @@ await test("waitlist persists normalized emails in R2 without calling Stripe", a
   assert.deepEqual(await duplicate.json(), { ok: true });
   assert.equal(store.size, 1);
   assert.equal(JSON.parse(store.get(key).value).createdAt, record.createdAt);
+
+  // Per-IP rate limiting blocks abusive bursts with 429 + Retry-After before touching R2.
+  const counts = new Map();
+  const limitedEnv = {
+    ...env,
+    WAITLIST_LIMITER: {
+      async limit({ key: limitKey }) {
+        const next = (counts.get(limitKey) ?? 0) + 1;
+        counts.set(limitKey, next);
+        return { success: next <= 2 };
+      },
+    },
+  };
+  const fromIp = (ip, email) =>
+    submit({ email }, { "Content-Type": "application/json", "CF-Connecting-IP": ip }, limitedEnv);
+  assert.equal((await fromIp("203.0.113.10", "one@example.com")).status, 200);
+  assert.equal((await fromIp("203.0.113.10", "two@example.com")).status, 200);
+  const storeCountBeforeLimit = store.size;
+  const blocked = await fromIp("203.0.113.10", "three@example.com");
+  assert.equal(blocked.status, 429);
+  assert.equal(blocked.headers.get("retry-after"), "60");
+  assert.match(blocked.headers.get("cache-control"), /no-store/);
+  assert.match((await blocked.json()).error, /too many attempts/i);
+  assert.equal(store.size, storeCountBeforeLimit);
+  assert.equal((await fromIp("203.0.113.11", "four@example.com")).status, 200);
+  assert.equal(counts.get("waitlist:203.0.113.10"), 3);
+  assert.equal(counts.get("waitlist:203.0.113.11"), 1);
+
+  // Rate limiter runtime error fails safely with 503 and does not write to R2.
+  const brokenLimiter = await submit({ email: "five@example.com" }, undefined, {
+    ...env,
+    WAITLIST_LIMITER: {
+      async limit() {
+        throw Error("limiter unavailable");
+      },
+    },
+  });
+  assert.equal(brokenLimiter.status, 503);
+  assert.doesNotMatch(await brokenLimiter.text(), /limiter unavailable/);
 
   // Missing or failing R2 bucket returns 503 safely.
   assert.equal((await submit({ email: "other@example.com" }, undefined, {})).status, 503);

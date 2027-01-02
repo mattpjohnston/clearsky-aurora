@@ -138,11 +138,16 @@ await test("Alerts flow is a free coming-soon waitlist with no checkout and tone
     const dialogText = await dialog.innerText();
     assert.match(dialogText, /not live yet/i, `${viewport.name}: dialog must state alerts are not live`);
     assert.match(dialogText, /no charge/i, `${viewport.name}: dialog must state there is no charge`);
+    assert.match(
+      dialogText,
+      /store your email only to notify you when clear-sky alerts launch/i,
+      `${viewport.name}: dialog must state what the email is used for`,
+    );
     assert.match(dialogText, /waitlist/i, `${viewport.name}: dialog must clearly identify the waitlist`);
     assert.doesNotMatch(
       dialogText,
-      /continue to pay|checkout|stripe|£\s*\d+|per month|season pass|winter pass/i,
-      `${viewport.name}: Alerts dialog must contain no payment or checkout copy`,
+      /continue to pay|checkout|stripe|£\s*\d+|per month|season pass|winter pass|capshock/i,
+      `${viewport.name}: Alerts dialog must contain no payment, checkout, or unrelated support copy`,
     );
     assert.equal(await page.locator("#payment, #pay, #plan, #channel").count(), 0);
 
@@ -210,7 +215,23 @@ await test("Alerts flow is a free coming-soon waitlist with no checkout and tone
       .getByText(/on the waitlist.*no charge/i)
       .waitFor();
 
-    // Server error keeps the user's input intact so they can retry.
+    // Rate-limited and server error responses keep the user's input intact so they can retry.
+    await page.route("**/api/waitlist", (route) =>
+      route.fulfill({
+        status: 429,
+        headers: { "Retry-After": "60" },
+        json: { error: "Too many attempts. Wait a minute and try again." },
+      }),
+    );
+    await emailInput.fill("throttled@example.com");
+    await submitButton.click();
+    await page
+      .locator("#message")
+      .getByText(/too many attempts/i)
+      .waitFor();
+    assert.equal(await emailInput.inputValue(), "throttled@example.com");
+
+    await page.unroute("**/api/waitlist");
     await page.route("**/api/waitlist", (route) =>
       route.fulfill({ status: 503, json: { error: "Waitlist signup is unavailable right now. Try again shortly." } }),
     );
@@ -235,6 +256,23 @@ await test("Alerts flow is a free coming-soon waitlist with no checkout and tone
     assert.deepEqual(errors, []);
     await context.close();
   }
+
+  // Real local Workers RateLimit binding throttles bursts from the same client IP with HTTP 429.
+  for (let i = 0; i < 10; i++) {
+    const res = await fetch(origin + "/api/waitlist", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.42" },
+      body: JSON.stringify({ email: `burst-${i}@example.com` }),
+    });
+    assert.equal(res.status, 200, `request ${i + 1} within burst limit should succeed`);
+  }
+  const throttled = await fetch(origin + "/api/waitlist", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.42" },
+    body: JSON.stringify({ email: "burst-over@example.com" }),
+  });
+  assert.equal(throttled.status, 429, "11th request within 60s from same IP must be rate limited");
+  assert.equal(throttled.headers.get("retry-after"), "60");
 
   // Navigating to Alerts from a local report opens the waitlist dialog with zero checkout/Stripe calls.
   const reportPage = await browser.newPage({ viewport: { width: 390, height: 844 } });
