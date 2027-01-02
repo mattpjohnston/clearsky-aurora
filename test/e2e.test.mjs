@@ -1068,16 +1068,34 @@ await test("report and home links preserve a valid forecast hour while canonical
     assert.ok(home.includes('href="/tonight/edinburgh?hour=' + expected + '"'));
     assert.ok(home.includes('<link rel="canonical" href="' + base + '/"'));
   }
-  for (const hour of ["999", "invalid", String(now + 49 * H), String(now - H)]) {
-    const html = await page("/tonight/edinburgh?hour=" + hour);
+  for (const hour of ["999", "invalid", "", String(now + 49 * H), String(now - H)]) {
+    const res = await report("/tonight/edinburgh?hour=" + hour, "GET", "live", readings);
+    assert.equal(res.status, 200);
+    const html = await res.text();
     assert.match(html, /<p class="answer">Aurora possible<span>.*Cloud opacity is 70% at 16:00 GMT/s);
     assert.match(html, /Cloud opacity<\/dt>\s*<dd>70%<\/dd>/);
+    assert.match(html, /The linked hour is unavailable/);
     assert.ok(html.includes('<link rel="canonical" href="' + base + '/tonight/edinburgh"'));
     assert.doesNotMatch(html, /<link rel="canonical" href="[^"]+\?/);
   }
   const current = await page("/tonight/edinburgh?hour=0");
   assert.match(current, /<p class="answer">Not fully dark<span>/);
   assert.match(current, /Cloud opacity<\/dt>\s*<dd>70%<\/dd>/);
+  assert.doesNotMatch(current, /The linked hour is unavailable/);
+  assert.ok(current.includes('href="/?spot=edinburgh&amp;hour=' + now + '"'));
+  const defaultReportHtml = await page("/tonight/edinburgh");
+  assert.doesNotMatch(defaultReportHtml, /The linked hour is unavailable/);
+  assert.match(defaultReportHtml, /<h1>Can I see the Northern Lights from Edinburgh tonight\?<\/h1>/);
+  const tomorrow = await page("/tonight/edinburgh?hour=" + (now + 30 * H));
+  assert.match(tomorrow, /<title>Can I see the Northern Lights from Edinburgh on 2 Jan 2027\?<\/title>/);
+  assert.match(tomorrow, /<h1>Can I see the Northern Lights from Edinburgh on 2 Jan 2027\?<\/h1>/);
+  assert.doesNotMatch(tomorrow, /<h1>[^<]*tonight/i);
+  assert.equal(await page(hub + "?hour=" + future), await page(hub), "The UK outlook must ignore the hour query");
+  assert.equal(await page(hub + "?hour=invalid"), await page(hub));
+  assert.match(
+    await (await report("/tonight/edinburgh?hour=999", "GET", "demo")).text(),
+    /The linked hour is unavailable/,
+  );
   const defaultHome = await page("/?spot=edinburgh");
   assert.ok(defaultHome.includes('href="/tonight/edinburgh"'));
   assert.doesNotMatch(defaultHome, /href="\/tonight\/edinburgh\?hour=/);

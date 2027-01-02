@@ -402,6 +402,7 @@ function Links({ place }: { place: Location | undefined }) {
   );
 }
 const iso = (t: number) => new Date(t).toISOString();
+const fullDate = (t: number) => date(t) + " " + new Date(t).getUTCFullYear();
 function sourceStamp(t: number | null | undefined) {
   if (t == null || !Number.isFinite(t)) return "Time unavailable";
   return <time datetime={iso(t)}>{iso(t).slice(0, 19).replace("T", " ")} UTC</time>;
@@ -471,14 +472,17 @@ const pct = (x: number) => Math.round(x) + "%";
 function report(data: Snapshot, place: Location | undefined, name: string | undefined, params: URLSearchParams) {
   if (data.mode !== "live" || !data.field || !data.places.length) return;
   const start = data.start;
-  const parsedHour = linkedHour(params, start);
+  const requestedHour = Boolean(place) && params.has("hour");
+  const parsedHour = requestedHour ? linkedHour(params, start) : null;
   const selectedHour = parsedHour != null && (params.get("hour") ?? "").trim() !== "";
-  const isoHour = isIsoHour(params.get("hour"));
+  const isoHour = selectedHour && isIsoHour(params.get("hour"));
   const hour = parsedHour ?? 0;
   const { hours, noon } = nightPeriod(start);
   const result = place ? placeOutlook(data, place) : ukOutlook(data);
   const pin = result.location;
   const now = read(data, pin.lat, pin.lon, hour, false);
+  const selectedTime = selectedHour ? now.time : null;
+  const selectedOutsideTonight = selectedTime != null && (selectedTime < noon || selectedTime >= noon + 24 * H);
   const rows = Array.from({ length: hours }, (_, i) => read(data, pin.lat, pin.lon, i, false)).filter(
     (row) => row.time >= noon && row.dark > 0,
   );
@@ -493,7 +497,7 @@ function report(data: Snapshot, place: Location | undefined, name: string | unde
   const detail =
     result.summary != null
       ? " " + result.summary
-      : ` ${place?.slug === "isle-of-skye" ? "on" : "in"} ${name} on ${date(now.time)} ${new Date(now.time).getUTCFullYear()}. Cloud opacity is ${pct(now.cloud)} at ${time(now.time)}. NOAA’s ${pct(now.aurora)} aurora forecast is ${validity}. The cloud and darkness outlook assumes unchanged aurora activity.`;
+      : ` ${place?.slug === "isle-of-skye" ? "on" : "in"} ${name} on ${fullDate(now.time)}. Cloud opacity is ${pct(now.cloud)} at ${time(now.time)}. NOAA’s ${pct(now.aurora)} aurora forecast is ${validity}. The cloud and darkness outlook assumes unchanged aurora activity.`;
   const mapHour = selectedHour ? now.time : result.clear?.time;
   const measurements = [
     { name: "Aurora probability", value: Math.round(now.aurora), unitText: "%", description: pin.name },
@@ -595,17 +599,31 @@ function report(data: Snapshot, place: Location | undefined, name: string | unde
       </section>
     </>
   );
-  return { pin, description: answer + detail, body, dataset, sources: feeds.body };
+  return {
+    pin,
+    description: answer + detail,
+    body,
+    dataset,
+    sources: feeds.body,
+    selectedTime,
+    selectedOutsideTonight,
+  };
 }
 function documentPage(path: string, data: Snapshot, place: Location | undefined, params: URLSearchParams) {
   const name =
     place && ["lake-district", "isle-of-skye", "cairngorms", "brecon-beacons"].includes(place.slug)
       ? "the " + place.name
       : place?.name;
-  const title = name
-    ? "Can I see the Northern Lights from " + name + " tonight?"
-    : "Can you see the aurora in the UK tonight?";
   const outlook = report(data, place, name, params);
+  const invalidHour = Boolean(place) && params.has("hour") && linkedHour(params, data.start) == null;
+  const title = name
+    ? "Can I see the Northern Lights from " +
+      name +
+      (outlook?.selectedTime != null && outlook.selectedOutsideTonight
+        ? " on " + fullDate(outlook.selectedTime)
+        : " tonight") +
+      "?"
+    : "Can you see the aurora in the UK tonight?";
   const unavailable = "Live readings are unavailable. Check again shortly.";
   const pin = place ?? outlook?.pin;
   const map = pin ? "/?spot=" + pin.slug : "/";
@@ -621,6 +639,11 @@ function documentPage(path: string, data: Snapshot, place: Location | undefined,
         <main>
           <article>
             <h1>{title}</h1>
+            {invalidHour && (
+              <p class="late" role="status">
+                The linked hour is unavailable. Showing the default outlook instead.
+              </p>
+            )}
             {outlook?.body ?? <p class="answer">{unavailable}</p>}
             {!outlook && (
               <a class="map-link" href={map}>
