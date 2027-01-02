@@ -20,8 +20,9 @@ function parseRgb(css) {
   return [Number(match[1]), Number(match[2]), Number(match[3])];
 }
 
+// Catches dark green tokens such as --ink (#09271e -> rgb(9,39,30), g-b=9) and old --chart-clear (#194639).
 function isGreenDominant([r, g, b]) {
-  return g > r + 12 && g > b + 12;
+  return g > r + 4 && g > b + 4;
 }
 
 async function makeGrid(demo, field, cloudFor) {
@@ -46,58 +47,79 @@ async function auditMarkers(page, label) {
   const audit = await page.evaluate(async () => {
     await document.fonts.ready;
     const mapRect = document.getElementById("map").getBoundingClientRect();
-    const chrome = ["tools", "panel", "key", "target"]
-      .map((id) => ({ id, r: document.getElementById(id).getBoundingClientRect() }))
-      .filter(({ r }) => r.width > 0 && r.height > 0);
     const buttons = [...document.querySelectorAll("#markers button")].map((btn) => {
       const r = btn.getBoundingClientRect();
       const pill = btn.querySelector("b").getBoundingClientRect();
+      const clipTop = Number.parseFloat(btn.style.getPropertyValue("--clip-top") || "0");
+      const clipBottom = Number.parseFloat(btn.style.getPropertyValue("--clip-bottom") || "0");
       return {
         text: btn.innerText.replace(/\s+/g, " ").trim(),
         active: btn.classList.contains("active"),
         r: { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height },
+        hit: {
+          left: r.left,
+          right: r.right,
+          top: Math.max(mapRect.top, r.top + clipTop),
+          bottom: Math.min(mapRect.bottom, r.bottom - clipBottom),
+        },
         pill: { left: pill.left, right: pill.right, top: pill.top, bottom: pill.bottom },
       };
     });
-    const overlaps = [];
+    const hitOverlaps = [];
+    const pillOverlaps = [];
     for (let i = 0; i < buttons.length; i++) {
       for (let j = i + 1; j < buttons.length; j++) {
-        const a = buttons[i].r;
-        const b = buttons[j].r;
-        if (a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top) {
-          overlaps.push([buttons[i].text, buttons[j].text]);
+        const a = buttons[i].hit;
+        const b = buttons[j].hit;
+        if (a.left < b.right && a.right > b.left && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5) {
+          hitOverlaps.push([buttons[i].text, buttons[j].text]);
+        }
+        const pa = buttons[i].pill;
+        const pb = buttons[j].pill;
+        if (pa.left < pb.right && pa.right > pb.left && pa.top < pb.bottom && pa.bottom > pb.top) {
+          pillOverlaps.push([buttons[i].text, buttons[j].text]);
         }
       }
     }
     const undersized = buttons
       .filter((b) => b.r.width < 48 || b.r.height < 48)
       .map((b) => [b.text, b.r.width, b.r.height]);
-    const clipped = buttons
+    const clippedPills = buttons
       .filter(
         (b) =>
           b.r.left < mapRect.left - 0.5 ||
           b.r.right > mapRect.right + 0.5 ||
-          b.r.top < mapRect.top - 0.5 ||
-          b.r.bottom > mapRect.bottom + 0.5,
+          b.pill.top < mapRect.top - 0.5 ||
+          b.pill.bottom > mapRect.bottom + 0.5,
       )
       .map((b) => b.text);
-    const chromeHits = [];
-    for (const btn of buttons) {
-      for (const { id, r } of chrome) {
-        if (btn.r.left < r.right && btn.r.right > r.left && btn.r.top < r.bottom && btn.r.bottom > r.top) {
-          chromeHits.push([btn.text, id]);
-        }
-      }
-    }
-    const stolen = [];
+    const pillStolen = [];
+    const hitStolen = [];
     for (const btn of document.querySelectorAll("#markers button")) {
       const r = btn.getBoundingClientRect();
+      const pill = btn.querySelector("b").getBoundingClientRect();
+      const clipTop = Number.parseFloat(btn.style.getPropertyValue("--clip-top") || "0");
+      const clipBottom = Number.parseFloat(btn.style.getPropertyValue("--clip-bottom") || "0");
       const name = btn.innerText.replace(/\s+/g, " ").trim();
-      for (const fy of [0.1, 0.25, 0.5, 0.75, 0.9]) {
-        for (const fx of [0.1, 0.5, 0.9]) {
-          const hit = document.elementFromPoint(r.left + r.width * fx, r.top + r.height * fy)?.closest("button");
+      for (const fy of [0.05, 0.25, 0.5, 0.75, 0.95]) {
+        for (const fx of [0.05, 0.5, 0.95]) {
+          const hit = document
+            .elementFromPoint(pill.left + pill.width * fx, pill.top + pill.height * fy)
+            ?.closest("button");
           if (hit !== btn) {
-            stolen.push({ intended: name, got: hit?.innerText?.replace(/\s+/g, " ").trim() ?? null, fx, fy });
+            pillStolen.push({ intended: name, got: hit?.innerText?.replace(/\s+/g, " ").trim() ?? null, fx, fy });
+          }
+        }
+      }
+      const hTop = Math.max(mapRect.top, r.top + clipTop) + 0.5;
+      const hBot = Math.min(mapRect.bottom, r.bottom - clipBottom) - 0.5;
+      if (hBot > hTop) {
+        for (const fy of [0.05, 0.5, 0.95]) {
+          for (const fx of [0.1, 0.5, 0.9]) {
+            const hit = document.elementFromPoint(r.left + r.width * fx, hTop + (hBot - hTop) * fy)?.closest("button");
+            if (hit !== btn) {
+              hitStolen.push({ intended: name, got: hit?.innerText?.replace(/\s+/g, " ").trim() ?? null, fx, fy });
+            }
           }
         }
       }
@@ -105,19 +127,21 @@ async function auditMarkers(page, label) {
     return {
       count: buttons.length,
       names: buttons.map((b) => b.text),
-      overlaps,
+      hitOverlaps,
+      pillOverlaps,
       undersized,
-      clipped,
-      chromeHits,
-      stolen,
+      clippedPills,
+      pillStolen,
+      hitStolen,
     };
   });
   assert.ok(audit.count > 0, `${label}: expected visible markers`);
-  assert.deepEqual(audit.overlaps, [], `${label}: overlapping marker hit areas`);
-  assert.deepEqual(audit.undersized, [], `${label}: marker hit areas below 48x48`);
-  assert.deepEqual(audit.clipped, [], `${label}: marker hit areas clipped by map bounds`);
-  assert.deepEqual(audit.chromeHits, [], `${label}: marker hit areas overlapping map chrome`);
-  assert.deepEqual(audit.stolen, [], `${label}: taps inside marker hit area stolen by another control`);
+  assert.deepEqual(audit.pillOverlaps, [], `${label}: overlapping visible marker pills`);
+  assert.deepEqual(audit.hitOverlaps, [], `${label}: overlapping effective marker hit regions`);
+  assert.deepEqual(audit.undersized, [], `${label}: marker buttons below 48x48`);
+  assert.deepEqual(audit.clippedPills, [], `${label}: marker pills clipped by map bounds`);
+  assert.deepEqual(audit.pillStolen, [], `${label}: taps inside visible marker pill stolen by another button`);
+  assert.deepEqual(audit.hitStolen, [], `${label}: taps inside marker hit region stolen by another control`);
   return audit;
 }
 
@@ -166,7 +190,7 @@ await test("visitor P2 fixes hold across desktop and mobile without breaking col
     await page.route("**/api/grid", (route) => route.fulfill({ json: activeData }));
     await page.route("**/api/bz", (route) => route.fulfill({ json: {} }));
 
-    // --- 1. P2 #1 ("Clearest dark spell tonight") + P2 #3 (non-green chart & honest key) + cold #air ---
+    // --- 1. P2 #1 ("Clearest dark spell tonight") + P2 #3 (non-green chart, top edge & honest key) + cold #air ---
     await page.goto(origin);
     await page.locator("#markers button").first().waitFor();
     await page.evaluate(() => document.fonts.ready);
@@ -176,6 +200,10 @@ await test("visitor P2 fixes hold across desktop and mobile without breaking col
       air.opaque > 0 && air.fraction > 0.5 && air.distinct > 20,
       `${viewport.name} cold #air must paint: ${JSON.stringify(air)}`,
     );
+
+    // Cairngorms stays visible on a 0% night on both desktop and 390px mobile (same as main).
+    await page.getByRole("button", { name: "Cairngorms", exact: true }).waitFor();
+    await auditMarkers(page, `${viewport.name} 0% night`);
 
     assert.equal(await page.locator("#bestTitle").innerText(), "Clearest dark spell tonight");
     assert.equal(await page.locator("#bestName").innerText(), "Belfast");
@@ -187,7 +215,8 @@ await test("visitor P2 fixes hold across desktop and mobile without breaking col
     );
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), viewport.width);
 
-    // P2 #3: On a 0% aurora night, neither #chartKey nor the rendered #graph canvas may use green.
+    // P2 #3: On a 0% aurora night, neither #chartKey nor the rendered #graph canvas may use green,
+    // and the clear-and-dark band must draw its silver top edge (and not on cloudy dark hours).
     const zeroChart = await page.evaluate(() => {
       const spans = [...document.querySelectorAll("#chartKey span")];
       const swatches = spans.map((span) => {
@@ -201,23 +230,54 @@ await test("visitor P2 fixes hold across desktop and mobile without breaking col
       const canvas = document.getElementById("graph");
       const ctx = canvas.getContext("2d");
       const { data, width, height } = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      let greenPixels = 0;
-      const clearBg = getComputedStyle(document.documentElement).getPropertyValue("--chart-clear").trim();
-      const darkBg = getComputedStyle(document.documentElement).getPropertyValue("--chart-dark").trim();
+      const scale = Math.min(devicePixelRatio, 2);
+      const fontSize = Number.parseFloat(getComputedStyle(canvas).fontSize) * scale;
+      const spacing = fontSize / 2;
+      ctx.font = fontSize + "px Paper Mono";
+      const left = ctx.measureText("100%").width + spacing;
+      const right = width - scale;
+      const top = spacing + 2 * scale;
+      const plotW = right - left;
+      const style = getComputedStyle(document.documentElement);
       const hexToRgb = (hex) => [0, 2, 4].map((i) => parseInt(hex.slice(1 + i, 3 + i), 16));
-      const [cr, cg, cb] = hexToRgb(clearBg);
-      const [dr, dg, db] = hexToRgb(darkBg);
+      const [cr, cg, cb] = hexToRgb(style.getPropertyValue("--chart-clear").trim());
+      const [dr, dg, db] = hexToRgb(style.getPropertyValue("--chart-dark").trim());
+      const [sr, sg, sb] = hexToRgb(style.getPropertyValue("--subtle").trim());
+      let greenPixels = 0;
       let clearPixels = 0;
       let darkPixels = 0;
       for (let i = 0; i < data.length; i += 4) {
         const r = data[i];
         const g = data[i + 1];
         const b = data[i + 2];
-        if (g > r + 15 && g > b + 15) greenPixels++;
+        if (g > r + 4 && g > b + 4) greenPixels++;
         if (Math.abs(r - cr) <= 2 && Math.abs(g - cg) <= 2 && Math.abs(b - cb) <= 2) clearPixels++;
         if (Math.abs(r - dr) <= 2 && Math.abs(g - dg) <= 2 && Math.abs(b - db) <= 2) darkPixels++;
       }
-      return { swatches, greenPixels, clearPixels, darkPixels, total: width * height };
+      // Sample the second pixel row of the 2*scale top cap (below the 1*scale 100% gridline).
+      const capY = Math.floor(top + scale);
+      const countCap = (x0, x1) => {
+        let hits = 0;
+        for (let px = Math.ceil(x0); px < Math.floor(x1); px++) {
+          const idx = (capY * width + px) * 4;
+          if (Math.abs(data[idx] - sr) <= 6 && Math.abs(data[idx + 1] - sg) <= 6 && Math.abs(data[idx + 2] - sb) <= 6) {
+            hits++;
+          }
+        }
+        return hits;
+      };
+      // Hours 1..3 are clear and dark (skipping selected-hour hairline at hour 0); hours 25..28 are cloudy dark.
+      const clearTopCapPixels = countCap(left + (plotW * 0.5) / 48, left + (plotW * 3.2) / 48);
+      const cloudyTopCapPixels = countCap(left + (plotW * 25) / 48, left + (plotW * 28) / 48);
+      return {
+        swatches,
+        greenPixels,
+        clearPixels,
+        darkPixels,
+        clearTopCapPixels,
+        cloudyTopCapPixels,
+        total: width * height,
+      };
     });
     assert.deepEqual(
       zeroChart.swatches.map((s) => s.label),
@@ -239,6 +299,15 @@ await test("visitor P2 fixes hold across desktop and mobile without breaking col
     );
     assert.ok(zeroChart.clearPixels > 50, `${viewport.name}: clear-and-dark band missing from chart`);
     assert.ok(zeroChart.darkPixels > 50, `${viewport.name}: cloudy dark band missing from chart`);
+    assert.ok(
+      zeroChart.clearTopCapPixels >= 10,
+      `${viewport.name}: clear-and-dark top edge cap missing from chart (${zeroChart.clearTopCapPixels} px)`,
+    );
+    assert.equal(
+      zeroChart.cloudyTopCapPixels,
+      0,
+      `${viewport.name}: cloudy dark band must not draw the clear-and-dark top edge (${zeroChart.cloudyTopCapPixels} px)`,
+    );
 
     const { violations: zeroViolations } = await new AxeBuilder({ page }).analyze();
     assert.deepEqual(zeroViolations, [], `${viewport.name}: axe violations on 0% overview`);
@@ -282,7 +351,7 @@ await test("visitor P2 fixes hold across desktop and mobile without breaking col
         const r = data[i];
         const g = data[i + 1];
         const b = data[i + 2];
-        if (g > r + 15 && g > b + 15) greenPixels++;
+        if (g > r + 4 && g > b + 4) greenPixels++;
         if (Math.abs(r - cr) <= 2 && Math.abs(g - cg) <= 2 && Math.abs(b - cb) <= 2) clearPixels++;
       }
       // On a 45% aurora night, green pixels belong only to the thin 1.5px aurora line + marker,
@@ -296,47 +365,66 @@ await test("visitor P2 fixes hold across desktop and mobile without breaking col
     );
     assert.ok(activeChart.clearPixels > 50, `${viewport.name}: non-green clear-and-dark band must still render`);
 
-    // --- 5. P2 #4: Cairngorms/Northumberland hit-area overlap fix ---
-    await auditMarkers(page, `${viewport.name} active (1x zoom)`);
-    const cairngorms = page.getByRole("button", { name: "Cairngorms", exact: true });
-    await cairngorms.waitFor();
-    const cairngormsBox = await cairngorms.boundingBox();
-    assert.ok(cairngormsBox.width >= 48 && cairngormsBox.height >= 48);
-    // Tap near the lower edge of Cairngorms (where Northumberland's 48px button previously stole taps).
-    await page.mouse.click(cairngormsBox.x + cairngormsBox.width * 0.5, cairngormsBox.y + cairngormsBox.height - 4);
-    await page.getByRole("heading", { name: "Cairngorms", exact: true }).waitFor();
-    await page.getByRole("button", { name: "Overview", exact: true }).click();
-    await page.locator("#overview").waitFor();
-
-    // When both Cairngorms and Northumberland are visible (1x on desktop, zoomed in on mobile),
-    // verify zero overlap and that clicking Cairngorms's bottom selects Cairngorms while Northumberland's top selects Northumberland.
-    if (viewport.name === "mobile") {
-      await page.getByRole("button", { name: "Zoom in", exact: true }).click();
-      await page.getByRole("button", { name: "Zoom in", exact: true }).click();
-      await page.getByRole("button", { name: "Zoom in", exact: true }).click();
-    }
+    // --- 5. P2 #4: Cairngorms and Northumberland stay visible at 1x on both desktop and mobile without stealing taps ---
     await page.getByRole("button", { name: "Cairngorms", exact: true }).waitFor();
     await page.getByRole("button", { name: "Northumberland", exact: true }).waitFor();
-    await auditMarkers(page, `${viewport.name} both Cairngorms and Northumberland visible`);
+    await auditMarkers(page, `${viewport.name} active (1x zoom, Cairngorms + Northumberland)`);
 
-    const cBox = await page.getByRole("button", { name: "Cairngorms", exact: true }).boundingBox();
-    const nBox = await page.getByRole("button", { name: "Northumberland", exact: true }).boundingBox();
-    assert.ok(
-      cBox.y + cBox.height <= nBox.y ||
-        nBox.y + nBox.height <= cBox.y ||
-        cBox.x + cBox.width <= nBox.x ||
-        nBox.x + nBox.width <= cBox.x,
-      `${viewport.name}: Cairngorms (${JSON.stringify(cBox)}) and Northumberland (${JSON.stringify(nBox)}) must not overlap`,
-    );
+    // Sweep every 2px vertically from Cairngorms's visible pill to Northumberland's visible pill at their shared x:
+    // inside either 48px button box, points above the midpoint must hit Cairngorms and below must hit Northumberland.
+    const pairCheck = await page.evaluate(() => {
+      const c = [...document.querySelectorAll("#markers button")].find((b) => b.innerText === "Cairngorms");
+      const n = [...document.querySelectorAll("#markers button")].find((b) => b.innerText === "Northumberland");
+      const cr = c.getBoundingClientRect();
+      const nr = n.getBoundingClientRect();
+      const cp = c.querySelector("b").getBoundingClientRect();
+      const np = n.querySelector("b").getBoundingClientRect();
+      const sharedX = (Math.max(cp.left, np.left) + Math.min(cp.right, np.right)) / 2;
+      const midY = (cp.bottom + np.top) / 2;
+      const wrong = [];
+      for (let y = Math.ceil(cp.top); y <= Math.floor(np.bottom); y += 2) {
+        if (Math.abs(y - midY) < 1) continue;
+        const inC = y >= cr.top && y <= cr.bottom;
+        const inN = y >= nr.top && y <= nr.bottom;
+        const expected = y < midY ? (inC ? "Cairngorms" : null) : inN ? "Northumberland" : null;
+        const actual = document.elementFromPoint(sharedX, y)?.closest("button")?.innerText ?? null;
+        if (actual !== expected) wrong.push({ y, expected, actual });
+      }
+      return {
+        wrong,
+        cTap: { x: sharedX, y: cp.bottom - 1 },
+        nTap: { x: sharedX, y: np.top + 1 },
+      };
+    });
+    assert.deepEqual(pairCheck.wrong, [], `${viewport.name}: Cairngorms/Northumberland midpoint hit split failed`);
 
-    await page.mouse.click(cBox.x + cBox.width * 0.5, cBox.y + cBox.height - 3);
+    // Real pointer tap inside the lower edge of Cairngorms's visible pill must select Cairngorms, not Northumberland.
+    await page.mouse.click(pairCheck.cTap.x, pairCheck.cTap.y);
     await page.getByRole("heading", { name: "Cairngorms", exact: true }).waitFor();
     await page.getByRole("button", { name: "Overview", exact: true }).click();
     await page.locator("#overview").waitFor();
 
-    const nBoxAgain = await page.getByRole("button", { name: "Northumberland", exact: true }).boundingBox();
-    await page.mouse.click(nBoxAgain.x + nBoxAgain.width * 0.5, nBoxAgain.y + 3);
+    // Real pointer tap inside the upper edge of Northumberland's visible pill must select Northumberland.
+    await page.mouse.click(pairCheck.nTap.x, pairCheck.nTap.y);
     await page.getByRole("heading", { name: "Northumberland", exact: true }).waitFor();
+    await page.getByRole("button", { name: "Overview", exact: true }).click();
+    await page.locator("#overview").waitFor();
+
+    // --- 5b. Dropped pin in top strip of 1280px map keeps its marker when the visible label fits ---
+    if (viewport.name === "desktop") {
+      const mapBox = await page.locator("#map").boundingBox();
+      let shown = 0;
+      for (let i = 0; i < 12; i++) {
+        const x = mapBox.x + mapBox.width * (0.42 + i * 0.04);
+        const y = mapBox.y + mapBox.height * 0.03;
+        await page.mouse.click(x, y);
+        await page.getByRole("heading", { name: "Dropped pin", exact: true }).waitFor();
+        if (await page.getByRole("button", { name: "Dropped pin", exact: true }).count()) shown++;
+        await page.getByRole("button", { name: "Overview", exact: true }).click();
+        await page.locator("#overview").waitFor();
+      }
+      assert.ok(shown >= 11, `top-strip dropped pins at 3% map height must show markers (got ${shown}/12)`);
+    }
 
     // --- 6. Alerts waitlist stays free with no checkout ---
     await page.getByRole("button", { name: "Alerts", exact: true }).click();
@@ -407,11 +495,19 @@ await test("visitor P2 fixes hold across desktop and mobile without breaking col
       await page.getByRole("link", { name: "Open Belfast on the map" }).getAttribute("href"),
       "/?spot=belfast&hour=" + now,
     );
-    const clearRowBg = await page
+    const reportRow = await page
       .locator("tbody tr.clear")
       .first()
-      .evaluate((tr) => getComputedStyle(tr).backgroundColor);
-    assert.equal(isGreenDominant(parseRgb(clearRowBg)), false, `report tr.clear must not be green (${clearRowBg})`);
+      .evaluate((tr) => {
+        const probe = document.createElement("span");
+        probe.style.backgroundColor = "var(--chart-clear)";
+        document.body.append(probe);
+        const expectedBg = getComputedStyle(probe).backgroundColor;
+        probe.remove();
+        return { bg: getComputedStyle(tr).backgroundColor, expectedBg };
+      });
+    assert.equal(isGreenDominant(parseRgb(reportRow.bg)), false, `report tr.clear must not be green (${reportRow.bg})`);
+    assert.equal(reportRow.bg, reportRow.expectedBg, "report tr.clear must use --chart-clear");
     await page.close();
   }
 });

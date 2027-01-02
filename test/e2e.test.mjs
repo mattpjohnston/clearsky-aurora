@@ -1312,7 +1312,7 @@ await test("visitor P2 fixes: tonight wording, non-zero UK highlight, and non-gr
   const clearHex = style.match(/--chart-clear:\s*#([0-9a-f]{6})/i)?.[1];
   assert.ok(clearHex, "expected hex token for --chart-clear");
   const [r, g, b] = [0, 2, 4].map((i) => parseInt(clearHex.slice(i, i + 2), 16));
-  assert.ok(!(g > r + 10 && g > b + 10), `--chart-clear (#${clearHex}) must not be green`);
+  assert.ok(!(g > r + 4 && g > b + 4), `--chart-clear (#${clearHex}) must not be green`);
   const reportCss = await (await get("/report.css")).text();
   assert.doesNotMatch(reportCss, /\.report\s+\.clear\s*\{[^}]*var\(--ink\)/);
 });

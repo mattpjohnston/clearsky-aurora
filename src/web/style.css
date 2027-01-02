@@ -304,6 +304,14 @@ main {
   border: 0;
   background: none;
   min-height: var(--target);
+  clip-path: inset(var(--clip-top, 0px) -4px var(--clip-bottom, 0px) -4px);
+}
+#markers button:focus-visible {
+  outline: none;
+}
+#markers button:focus-visible b {
+  outline: var(--stroke) solid var(--primary);
+  outline-offset: 0;
 }
 #markers b {
   white-space: pre;
