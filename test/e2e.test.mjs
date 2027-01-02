@@ -1010,7 +1010,7 @@ await test("home links every report and renders the requested pin and hour in th
   for (const link of locations) assert.ok(home.includes('href="' + link + '"'), link);
   assert.match(home, /Oldest inputs.*NOAA 9m ago.*MET Norway 3h ago/);
   for (const [query, place, cloud, hour] of [
-    ["?spot=Shetland", "Shetland", 65, Date.UTC(2027, 0, 1, 16)],
+    ["?spot=Shetland", "Shetland", 65, null],
     ["?spot=london&hour=7", "London", 2, Date.UTC(2027, 0, 1, 23)],
     ["?spot=london&hour=1798844400000", "London", 2, 1798844400000],
   ]) {
@@ -1019,7 +1019,7 @@ await test("home links every report and renders the requested pin and hour in th
     const details = html.match(/<div id="details">(.+?)<div id="overview"/s)[1];
     assert.ok(details.includes(">" + place + "</h2>"));
     assert.match(details, place === "Shetland" ? /Cloud all night/ : /Clear skies, no aurora expected/);
-    assert.ok(details.includes('href="/tonight/' + place.toLowerCase() + "?hour=" + hour + '"'));
+    assert.ok(details.includes('href="/tonight/' + place.toLowerCase() + (hour == null ? '"' : "?hour=" + hour + '"')));
     assert.match(html, new RegExp('id="cVal">' + cloud + "%"));
     assert.match(html, /id="mVal">\d+%/);
     assert.ok(metadata(html)[3].description.includes(place));
@@ -1071,6 +1071,20 @@ await test("report and home links preserve a valid forecast hour while canonical
   const current = await page("/tonight/edinburgh?hour=0");
   assert.match(current, /<p class="answer">Not fully dark<span>/);
   assert.match(current, /Cloud opacity<\/dt>\s*<dd>70%<\/dd>/);
+  const defaultHome = await page("/?spot=edinburgh");
+  assert.ok(defaultHome.includes('href="/tonight/edinburgh"'));
+  assert.doesNotMatch(defaultHome, /href="\/tonight\/edinburgh\?hour=/);
+  const cloudy = { ...readings, places: [{ ...readings.places[0], cloud: Array(49).fill(100) }] };
+  const cloudyPage = async (path) => (await report(path, "GET", "live", cloudy)).text();
+  const defaultReport = await cloudyPage("/tonight/edinburgh");
+  assert.match(defaultReport, /Cloud all night/);
+  assert.ok(defaultReport.includes('class="map-link" href="/?spot=edinburgh"'));
+  assert.doesNotMatch(defaultReport, /class="map-link" href="[^"]*hour=/);
+  assert.ok(
+    (await cloudyPage("/tonight/edinburgh?hour=" + future)).includes(
+      'class="map-link" href="/?spot=edinburgh&amp;hour=' + future + '"',
+    ),
+  );
 });
 
 await test("terrain downloads separately from the map script", async () => {

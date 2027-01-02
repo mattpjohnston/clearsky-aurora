@@ -183,7 +183,9 @@ const [beforeOutlook, afterOutlook] = mapBody.split("<!-- outlook -->");
 function home(data: Snapshot | undefined, place: Location | undefined, params: URLSearchParams) {
   const best = data && ukOutlook(data);
   const pin = place ?? best?.location;
-  const hour = linkedHour(params, data?.start ?? Math.floor(Date.now() / H) * H) ?? 0;
+  const parsedHour = linkedHour(params, data?.start ?? Math.floor(Date.now() / H) * H);
+  const selectedHour = parsedHour != null && (params.get("hour") ?? "").trim() !== "";
+  const hour = parsedHour ?? 0;
   const row = data && pin && read(data, pin.lat, pin.lon, hour, false);
   const isoHour = isIsoHour(params.get("hour"));
   const local = data && place && placeOutlook(data, place);
@@ -256,7 +258,10 @@ function home(data: Snapshot | undefined, place: Location | undefined, params: U
             <div class="actions">
               <a
                 id="localReport"
-                href={place && "/tonight/" + place.slug + (row ? "?hour=" + formatHour(row.time, isoHour) : "")}
+                href={
+                  place &&
+                  "/tonight/" + place.slug + (selectedHour && row ? "?hour=" + formatHour(row.time, isoHour) : "")
+                }
                 hidden={!place}
               >
                 Full report
@@ -495,7 +500,7 @@ function report(data: Snapshot, place: Location | undefined, name: string | unde
     result.summary != null
       ? " " + result.summary
       : ` ${place?.slug === "isle-of-skye" ? "on" : "in"} ${name} on ${date(now.time)} ${new Date(now.time).getUTCFullYear()}. Cloud opacity is ${pct(now.cloud)} at ${time(now.time)}. NOAA’s ${pct(now.aurora)} aurora forecast is ${validity}. The cloud and darkness outlook assumes unchanged aurora activity.`;
-  const mapHour = selectedHour ? now.time : result.clear ? result.clear.time : now.time;
+  const mapHour = selectedHour ? now.time : result.clear?.time;
   const measurements = [
     { name: "Aurora probability", value: Math.round(now.aurora), unitText: "%", description: pin.name },
     { name: "Cloud opacity", value: Math.round(now.cloud), unitText: "%", description: pin.name },
@@ -526,7 +531,10 @@ function report(data: Snapshot, place: Location | undefined, name: string | unde
           opacity.
         </p>
       )}
-      <a class="map-link" href={"/?spot=" + pin.slug + "&hour=" + formatHour(mapHour, selectedHour && isoHour)}>
+      <a
+        class="map-link"
+        href={"/?spot=" + pin.slug + (mapHour != null ? "&hour=" + formatHour(mapHour, selectedHour && isoHour) : "")}
+      >
         Open {pin.name} on the map
       </a>
       <section>

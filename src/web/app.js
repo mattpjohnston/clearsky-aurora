@@ -208,7 +208,8 @@ function updateReportLink() {
   }
   const row = series?.[state.h];
   const iso = isIsoHour(new URLSearchParams(location.search).get("hour"));
-  report.href = "/tonight/" + local.slug + (row && !state.replay ? "?hour=" + formatHour(row.time, iso) : "");
+  report.href =
+    "/tonight/" + local.slug + (row && !state.replay && state.h ? "?hour=" + formatHour(row.time, iso) : "");
 }
 function updateDetails() {
   const { pin } = state;
@@ -471,10 +472,8 @@ function writeView(entry) {
     // A postcode or GPS fix belongs in the fragment so it never reaches the server.
     else url.hash = new URLSearchParams(county ? { lat, lon, name, county } : { lat, lon, name });
   }
-  const currentHour = new URLSearchParams(location.search).get("hour");
-  const iso = isIsoHour(currentHour);
-  if (!state.replay && (state.h || (iso && currentHour != null)))
-    url.searchParams.set("hour", formatHour(series[state.h].time, iso));
+  const iso = isIsoHour(new URLSearchParams(location.search).get("hour"));
+  if (!state.replay && state.h) url.searchParams.set("hour", formatHour(series[state.h].time, iso));
   if (location.href === url.href) return;
   if (entry) history.pushState(entry, "", url);
   else history.replaceState(el("details").hidden ? null : history.state, "", url);
