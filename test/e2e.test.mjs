@@ -43,8 +43,13 @@ await test("the map and checkout returns serve working entry points", async () =
     assert.match(page, /src="\/app.js"/);
     assert.match(page, /MET Norway/);
     assert.doesNotMatch(page, /cloud cover/i);
-    assert.match(page, /Maximum cloud opacity/);
+    assert.match(page, /Cloud opacity/);
     assert.match(page, /estimate cloud opacity between forecast sites/);
+    assert.match(page, /id="waitlist"/);
+    assert.match(page, /not live yet/i);
+    assert.match(page, /no charge/i);
+    assert.doesNotMatch(page, /id="payment"|id="pay"|Continue to pay/);
+    assert.doesNotMatch(page, /id="alerts"[^>]*class="[^"]*\bprimary\b/);
   }
   for (const path of ["/app.js", "/map.js", "/sky.js", "/destination.js", "/style.css", "/coast.json"]) {
     const res = await get(path);
@@ -1025,6 +1030,82 @@ await test("home links every report and renders the requested pin and hour in th
     assert.ok(metadata(html)[3].description.includes(place));
   }
   assert.doesNotMatch(await page("?spot=invalid"), /\/tonight\/invalid/);
+});
+
+await test("waitlist persists normalized emails in R2 without calling Stripe", async (t) => {
+  let now = start;
+  t.mock.method(Date, "now", () => now);
+  const network = t.mock.method(globalThis, "fetch", async () => {
+    throw Error("waitlist must not make outbound network calls");
+  });
+  const store = new Map();
+  const env = {
+    STRIPE_TEST_SECRET_KEY: "sk_test_" + crypto.randomUUID(),
+    STRIPE_SECRET_KEY: "rk_live_" + crypto.randomUUID(),
+    STRIPE_WEBHOOK_SECRET: crypto.randomUUID(),
+    SKY: {
+      async put(key, value, options) {
+        if (options?.onlyIf instanceof Headers && options.onlyIf.get("if-none-match") === "*" && store.has(key))
+          return null;
+        store.set(key, { value, httpMetadata: options?.httpMetadata });
+        return { key };
+      },
+    },
+  };
+  const submit = (body, headers = { "Content-Type": "application/json" }, targetEnv = env) =>
+    worker.fetch(
+      new Request(origin + "/api/waitlist", {
+        method: "POST",
+        headers,
+        body: typeof body === "string" ? body : JSON.stringify(body),
+      }),
+      targetEnv,
+    );
+
+  const methodNotAllowed = await worker.fetch(new Request(origin + "/api/waitlist", { method: "GET" }), env);
+  assert.equal(methodNotAllowed.status, 405);
+  assert.equal(methodNotAllowed.headers.get("allow"), "POST");
+  assert.equal((await submit({ email: "a@example.com" }, { "Content-Type": "text/plain" })).status, 415);
+  assert.equal((await submit("not json")).status, 400);
+  assert.equal((await submit({ email: "a@example.com", pad: "x".repeat(4200) })).status, 413);
+  for (const invalid of [undefined, "", "person", "person@localhost", "a".repeat(250) + "@example.com"]) {
+    assert.equal((await submit({ email: invalid })).status, 400);
+  }
+  assert.equal(store.size, 0);
+
+  const first = await submit({ email: "  Aurora.Watcher+UK@Example.COM " });
+  assert.equal(first.status, 200);
+  assert.match(first.headers.get("cache-control"), /no-store/);
+  assert.equal(first.headers.get("referrer-policy"), "no-referrer");
+  assert.deepEqual(await first.json(), { ok: true });
+  assert.equal(store.size, 1);
+  const [[key, stored]] = [...store.entries()];
+  assert.match(key, /^waitlist\/[0-9a-f]{64}\.json$/);
+  assert.equal(stored.httpMetadata?.contentType, "application/json");
+  const record = JSON.parse(stored.value);
+  assert.equal(record.email, "aurora.watcher+uk@example.com");
+  assert.equal(record.createdAt, new Date(start).toISOString());
+
+  // Duplicate submission is idempotent and preserves the first record.
+  now += 60000;
+  const duplicate = await submit({ email: "aurora.watcher+uk@example.com" });
+  assert.equal(duplicate.status, 200);
+  assert.deepEqual(await duplicate.json(), { ok: true });
+  assert.equal(store.size, 1);
+  assert.equal(JSON.parse(store.get(key).value).createdAt, record.createdAt);
+
+  // Missing or failing R2 bucket returns 503 safely.
+  assert.equal((await submit({ email: "other@example.com" }, undefined, {})).status, 503);
+  const failing = await submit({ email: "other@example.com" }, undefined, {
+    SKY: {
+      async put() {
+        throw Error("r2 outage");
+      },
+    },
+  });
+  assert.equal(failing.status, 503);
+  assert.doesNotMatch(await failing.text(), /r2 outage/);
+  assert.equal(network.mock.callCount(), 0);
 });
 
 await test("terrain downloads separately from the map script", async () => {

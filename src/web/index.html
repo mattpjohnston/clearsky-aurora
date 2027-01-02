@@ -42,38 +42,29 @@
     <p>We send postcodes and unlisted place names to Postcodes.io.</p>
     <div id="spots"></div>
   </div>
-  <form id="payment" hidden>
-    <p class="warning">
-      Notification delivery is not yet available. Checkout gives you a private link to your plan. You won't receive
-      alerts.
-    </p>
-    <p>Set limits for clear skies when the sun is at least 18° below the horizon.</p>
-    <fieldset>
-      <legend>Up to five saved pins</legend>
-      <div id="pins"></div>
-    </fieldset>
-    <label>Minimum aurora probability (%)<input type="number" id="min" value="30" min="1" max="100" required /></label>
-    <label>Maximum cloud opacity (%)<input type="number" id="max" min="0" max="25" value="25" required /></label>
-    <label
-      >Alert channel<select id="channel">
-        <option>Email</option>
-        <option>Pushover</option>
-        <option>Telegram</option>
-        <option>Webhook</option>
-      </select></label
-    >
-    <label
-      ><span id="destinationLabel">Email address</span
-      ><input id="destination" type="email" required maxlength="500" placeholder="person@example.test"
-    /></label>
-    <label
-      >Plan<select id="plan">
-        <option value="season_pass">£9 winter pass to 30 April 2027</option>
-        <option value="monthly_alerts">£5 per month</option>
-      </select></label
-    >
-    <p>Stripe receives your destination, coordinates and alert settings.</p>
-    <button class="primary" id="pay">Continue to pay £9</button>
+  <form id="waitlist" hidden novalidate>
+    <p>Clear-sky alerts are not live yet. Leave your email to hear when they launch. There is no charge.</p>
+    <div class="field">
+      <label for="waitlistEmail">Email address</label>
+      <span id="waitlistHint" class="hint">Used only to let you know when alerts launch.</span>
+      <input
+        id="waitlistEmail"
+        name="email"
+        type="email"
+        required
+        maxlength="254"
+        autocomplete="email"
+        autocorrect="off"
+        autocapitalize="none"
+        spellcheck="false"
+        enterkeyhint="done"
+        placeholder="person@example.com"
+        aria-describedby="waitlistHint"
+        aria-invalid="false"
+      />
+      <p id="waitlistError" role="status"></p>
+    </div>
+    <button type="submit" class="primary" id="joinWaitlist">Join free waitlist</button>
   </form>
   <div id="access" hidden>
     <div id="confirmed" hidden>

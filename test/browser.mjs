@@ -106,12 +106,9 @@ async function checkReports(browser) {
   assert.equal(await page.evaluate(() => document.documentElement.scrollHeight), 844);
   await page.goBack();
   await page.getByRole("link", { name: "Alerts" }).click();
-  assert.ok(
-    await page
-      .getByRole("dialog")
-      .getByRole("checkbox", { name: /London/ })
-      .isChecked(),
-  );
+  await page.getByRole("heading", { name: "Alerts waitlist", exact: true }).waitFor();
+  assert.ok(await page.locator("#waitlistEmail").isVisible());
+  assert.match(await page.locator("#waitlist").innerText(), /not live yet.*no charge/is);
   await page.close();
   return responses;
 }
@@ -277,30 +274,19 @@ try {
     assert.equal(await page.getByRole("slider").inputValue(), "72");
     await button("Play").click();
     await button("Pause").click();
-    await button("Alerts. Notification delivery is not yet available").click();
-    assert.match(await page.locator("#payment").innerText(), /^Notification delivery is not yet available/);
-    assert.match(await page.locator("#plan option:checked").textContent(), /^£9/);
-    await page.locator("#plan").selectOption("monthly_alerts");
-    assert.match(await page.locator("#plan option:checked").textContent(), /^£5/);
-    assert.ok(await button("Continue to pay £5 per month").isVisible());
-    await page.locator("#plan").selectOption("season_pass");
-    for (const [channel, label] of [
-      ["Pushover", "Pushover user key"],
-      ["Telegram", "Telegram handle"],
-      ["Webhook", "Webhook URL"],
-      ["Email", "Email address"],
-    ]) {
-      await page.locator("#channel").selectOption(channel);
-      assert.ok(await page.getByLabel(label, { exact: true }).evaluate((e) => e.required && !e.validity.valid));
-    }
-    await page.locator("#channel").selectOption("Webhook");
-    await page.locator("#destination").fill("http://example.test/alerts");
-    await button("Continue to pay £9").click();
-    assert.ok(await page.locator("#destination").evaluate((e) => e.validity.customError));
-    await page.locator("#channel").selectOption("Email");
-    await page.locator("#destination").fill("person@example.test");
-    await button("Continue to pay £9").click();
-    await page.getByText(/Checkout is unavailable/).waitFor();
+    await button("Alerts").click();
+    await page.getByRole("heading", { name: "Alerts waitlist", exact: true }).waitFor();
+    const waitlistCopy = await page.locator("#waitlist").innerText();
+    assert.match(waitlistCopy, /not live yet/i);
+    assert.match(waitlistCopy, /no charge/i);
+    assert.doesNotMatch(waitlistCopy, /continue to pay|checkout|stripe|£\s*\d+/i);
+    await page.locator("#waitlistEmail").fill("not-an-email");
+    await button("Join free waitlist").click();
+    assert.equal(await page.locator("#waitlistEmail").getAttribute("aria-invalid"), "true");
+    assert.match(await page.locator("#waitlistError").innerText(), /valid email/i);
+    await page.locator("#waitlistEmail").fill("person@example.com");
+    await button("Join free waitlist").click();
+    await page.getByText(/on the waitlist.*no charge/i).waitFor();
     await check();
     await page.keyboard.press("Escape");
     const now = Date.UTC(2026, 11, 28, 22);
@@ -471,7 +457,7 @@ try {
     console.log(width, "passed");
   }
   await cold(port);
-  // Dedicated journey: alert signup, pricing, Stripe TEST-mode checkout to return page, and reload persistence.
+  // Legacy checkout return link persistence on reload (unrelated to the free Alerts waitlist flow).
   {
     const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
     const page = await context.newPage();
@@ -480,42 +466,12 @@ try {
     await page.route("**/api/grid", (route) => route.fulfill({ status: 503, body: "" }));
     const sessionId = "cs_test_" + crypto.randomUUID().replaceAll("-", "");
     const accessToken = crypto.randomUUID();
-    let checkoutPayload = null;
-    await page.route("**/api/checkout", async (route) => {
-      checkoutPayload = route.request().postDataJSON();
-      return route.fulfill({ json: { url: "https://checkout.stripe.com/c/pay/" + sessionId } });
-    });
-    await page.route("https://checkout.stripe.com/c/pay/**", (route) =>
-      route.fulfill({
-        status: 303,
-        headers: { location: "http://localhost:" + port + "/checkout/success?session_id=" + sessionId },
-      }),
-    );
     await page.route("**/api/entitlement?*", (route) =>
       route.fulfill({
         json: { status: "active", active: true, plan: "season_pass", token: accessToken },
       }),
     );
-    await page.goto("http://localhost:" + port);
-    await page.locator("#markers button").first().waitFor();
-    await page.getByRole("button", { name: "Alerts. Notification delivery is not yet available", exact: true }).click();
-    const options = await page.locator("#plan option").allTextContents();
-    assert.ok(
-      options.some((o) => o.includes("£9")),
-      "season pass pricing visible",
-    );
-    assert.ok(
-      options.some((o) => o.includes("£5")),
-      "monthly pricing visible",
-    );
-    await page.locator("#plan").selectOption("season_pass");
-    await page.locator("#channel").selectOption("Email");
-    await page.locator("#destination").fill("alerts@example.test");
-    await page.getByRole("button", { name: "Continue to pay £9", exact: true }).click();
-    await page.waitForURL("**/checkout/success?session_id=" + sessionId);
-    assert.equal(checkoutPayload?.plan, "season_pass");
-    assert.equal(checkoutPayload?.channel, "Email");
-    assert.equal(checkoutPayload?.destination, "alerts@example.test");
+    await page.goto("http://localhost:" + port + "/checkout/success?session_id=" + sessionId);
     await page.getByText("Access confirmed").waitFor();
     const expectedAccessUrl = "http://localhost:" + port + "/checkout/success?token=" + accessToken;
     assert.equal(await page.locator("#accessUrl").inputValue(), expectedAccessUrl);
@@ -524,7 +480,7 @@ try {
     assert.equal(await page.locator("#accessUrl").inputValue(), expectedAccessUrl);
     assert.deepEqual(errors, []);
     await context.close();
-    console.log("checkout journey passed");
+    console.log("checkout return persistence passed");
   }
 } finally {
   await browser.close();

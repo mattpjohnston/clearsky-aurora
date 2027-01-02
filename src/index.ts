@@ -1,6 +1,7 @@
 import relief from "./web/relief.jpg?inline";
 import { entitlement, webhook } from "./entitlements";
 import { checkout, stripeMode } from "./checkout";
+import { waitlist } from "./waitlist";
 import preview from "./web/og.png?inline";
 import { faviconIco } from "./favicon";
 import faviconSvg from "./web/favicon.svg?raw";
@@ -53,6 +54,10 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
+    if (path === "/api/waitlist") {
+      if (request.method !== "POST") return new Response(null, { status: 405, headers: { Allow: "POST" } });
+      return waitlist(request, env.SKY);
+    }
     const stripeKey = env.STRIPE_SECRET_KEY || env.STRIPE_TEST_SECRET_KEY;
     if (path === "/api/checkout" && request.method === "POST")
       return checkout(request, stripeKey, Boolean(env.SKY && env.STRIPE_WEBHOOK_SECRET));

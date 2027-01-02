@@ -64,12 +64,24 @@ try {
     .slice(0, 5);
 } catch {}
 const modal = el("modal");
+let waitlistRequest = 0;
+let waitlistEdited = false;
+function setModalMessage(text, tone = "warning") {
+  const node = el("message");
+  node.textContent = text;
+  node.classList.toggle("confirmed", tone === "confirmed");
+  node.classList.toggle("pending", tone === "pending");
+}
 function open(title, id) {
   set("title", title);
-  set("message", "");
-  for (const name of ["search", "options", "payment", "info", "access"]) el(name).hidden = name !== id;
+  setModalMessage("");
+  for (const name of ["search", "options", "waitlist", "info", "access"]) el(name).hidden = name !== id;
   modal.showModal();
 }
+modal.addEventListener("close", () => {
+  ++waitlistRequest;
+  waitlistEdited = false;
+});
 el("close").onclick = () => modal.close();
 el("layers").onclick = () => open("Map layers", "options");
 el("about").onclick = () => open("Map information", "info");
@@ -712,74 +724,71 @@ el("save").onclick = () => {
   else if (saved.length < 5) {
     const { lat, lon, name, county } = state.pin;
     saved.push({ lat, lon, name, county });
-  } else return el("alerts").click();
-  store();
-};
-el("plan").onchange = () =>
-  set("pay", el("plan").value === "season_pass" ? "Continue to pay £9" : "Continue to pay £5 per month");
-el("alerts").onclick = () => {
-  open("Clear-sky alerts", "payment");
-  el("pins").replaceChildren();
-  for (const p of saved.length ? saved : [state.pin]) {
-    const label = document.createElement("label"),
-      check = document.createElement("input");
-    check.type = "checkbox";
-    check.checked = true;
-    check.name = "pin";
-    check.value = coord(p);
-    const coordinates = document.createElement("code");
-    coordinates.textContent = coord(p);
-    label.append(check, placeName(p), coordinates);
-    el("pins").append(label);
-  }
-};
-const deliveryFields = {
-  Email: ["Email address", "email", "person@example.test"],
-  Pushover: ["Pushover user key", "text", "30 letters or digits"],
-  Telegram: ["Telegram handle", "text", "@username"],
-  Webhook: ["Webhook URL", "url", "https://example.test/webhook"],
-};
-el("channel").onchange = () => {
-  const [label, type, hint] = deliveryFields[el("channel").value];
-  set("destinationLabel", label);
-  el("destination").type = type;
-  el("destination").placeholder = hint;
-  el("destination").value = "";
-  el("destination").setCustomValidity("");
-};
-el("destination").oninput = () => el("destination").setCustomValidity("");
-el("payment").onsubmit = async (e) => {
-  e.preventDefault();
-  const pins = new FormData(el("payment")).getAll("pin");
-  if (!pins.length) return set("message", "Select at least one pin.");
-  const channel = el("channel").value;
-  const destination = validateDestination(channel, el("destination").value);
-  if (!destination) {
-    el("destination").setCustomValidity("Enter a valid " + deliveryFields[channel][0] + ".");
-    el("destination").reportValidity();
+  } else {
+    el("locate").click();
+    searchMessage("You can save up to five pins. Pick a saved pin to remove it.");
     return;
   }
-  el("pay").disabled = true;
+  store();
+};
+function setWaitlistError(text) {
+  set("waitlistError", text);
+  const input = el("waitlistEmail");
+  input.setAttribute("aria-invalid", text ? "true" : "false");
+  input.setAttribute("aria-describedby", text ? "waitlistHint waitlistError" : "waitlistHint");
+}
+el("alerts").onclick = () => {
+  ++waitlistRequest;
+  waitlistEdited = false;
+  el("waitlist").reset();
+  el("joinWaitlist").disabled = false;
+  setWaitlistError("");
+  open("Alerts waitlist", "waitlist");
+  el("waitlistEmail").focus();
+};
+el("waitlistEmail").oninput = () => {
+  waitlistEdited = true;
+  setWaitlistError("");
+  if (el("message").classList.contains("confirmed")) setModalMessage("");
+};
+el("waitlistEmail").onblur = () => {
+  if (!waitlistEdited) return;
+  const value = el("waitlistEmail").value;
+  if (!value.trim()) return;
+  const valid = validateDestination("Email", value);
+  if (!valid || valid.length > 254) setWaitlistError("Enter a valid email address, such as person@example.com.");
+};
+el("waitlist").onsubmit = async (e) => {
+  e.preventDefault();
+  const input = el("waitlistEmail");
+  const email = validateDestination("Email", input.value);
+  if (!email || email.length > 254) {
+    setWaitlistError("Enter a valid email address, such as person@example.com.");
+    input.focus();
+    return;
+  }
+  const reqId = ++waitlistRequest;
+  setWaitlistError("");
+  setModalMessage("Saving your email…", "pending");
+  el("joinWaitlist").disabled = true;
   try {
-    const res = await fetch("/api/checkout", {
+    const res = await fetch("/api/waitlist", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        plan: el("plan").value,
-        channel,
-        destination,
-        aurora: +el("min").value,
-        cloud: +el("max").value,
-        pins,
-      }),
+      body: JSON.stringify({ email }),
+      signal: AbortSignal.timeout(8000),
     });
-    const result = await res.json();
-    if (!res.ok) return set("message", result.error);
-    location.assign(result.url);
+    const result = await res.json().catch(() => null);
+    if (reqId !== waitlistRequest || !modal.open || el("waitlist").hidden) return;
+    if (!res.ok) return setModalMessage(result?.error || "Could not save your email. Try again.");
+    waitlistEdited = false;
+    el("waitlist").reset();
+    setModalMessage("You are on the waitlist. We will email you when alerts launch. There is no charge.", "confirmed");
   } catch {
-    set("message", "Could not reach checkout. Try again.");
+    if (reqId !== waitlistRequest || !modal.open || el("waitlist").hidden) return;
+    setModalMessage("Could not reach the waitlist. Try again.");
   } finally {
-    el("pay").disabled = false;
+    if (reqId === waitlistRequest) el("joinWaitlist").disabled = false;
   }
 };
 el("export").onclick = () => {
