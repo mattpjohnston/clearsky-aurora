@@ -1,6 +1,9 @@
 import { locations } from "./locations.js";
 
 export const H = 3600000;
+const isoHour = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/i;
+export const isIsoHour = (value) => isoHour.test((value ?? "").trim());
+export const formatHour = (time, iso) => (iso ? new Date(time).toISOString() : String(time));
 const uk = { timeZone: "Europe/London" };
 const day = new Intl.DateTimeFormat("en-GB", { ...uk, day: "numeric", month: "short" });
 const clock = new Intl.DateTimeFormat("en-GB", { ...uk, hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
@@ -125,8 +128,21 @@ export function linkedPlace(params) {
 }
 
 export function linkedHour(params, start, remaining = 48) {
-  const hour = Number(params.get("hour") ?? "0");
-  const h = hour > 48 ? (hour - start) / H : hour;
+  const raw = params.get("hour");
+  let h = 0;
+  if (raw != null) {
+    const value = raw.trim();
+    if (!value) return null;
+    if (isIsoHour(value)) {
+      const stamp = Date.parse(value);
+      if (!Number.isFinite(stamp)) return null;
+      h = (stamp - start) / H;
+    } else {
+      const hour = Number(value);
+      if (!Number.isFinite(hour)) return null;
+      h = hour > 48 ? (hour - start) / H : hour;
+    }
+  }
   return Number.isInteger(h) && h >= 0 && h <= remaining ? h : null;
 }
 

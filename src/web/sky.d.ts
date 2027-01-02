@@ -1,6 +1,8 @@
 import type { Snapshot } from "../sky";
 import type { Location } from "./locations.js";
 export const H: number;
+export function isIsoHour(value: string | null | undefined): boolean;
+export function formatHour(time: number, iso: boolean): string;
 type Reading = {
   time: number;
   aurora: number;
@@ -20,6 +22,7 @@ type Outlook = { label: string; location: Location; night: [number, number] | nu
 export function placeOutlook(data: Snapshot, pin: Location): Outlook & { peak?: never; summary?: never };
 export function linkedPlace(params: URLSearchParams): Location | undefined;
 export function linkedHour(params: URLSearchParams, start: number, remaining?: number): number | null;
+export function verdict(row: Reading): string;
 export function ukOutlook(data: Snapshot): Outlook & { peak: number; summary: string };
 export function nightPeriod(start: number): { hours: number; noon: number };
 export function clearHour(row: Reading): boolean;
