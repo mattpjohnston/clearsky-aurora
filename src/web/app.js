@@ -52,7 +52,7 @@ const set = (id, text) => (el(id).textContent = text);
 const pct = (x) => Math.round(x) + "%";
 const coord = (p) => [p.lat, p.lon].map((n) => n.toFixed(3)).join(",");
 const placeName = (pin) => (pin.county ? pin.name + ", " + pin.county : pin.name);
-const state = { h: 0, offset: 0, replay: false, hourChosen: false };
+const state = { h: 0, offset: 0, replay: false };
 const start = () => state.data.start + state.offset * H;
 let render,
   series,
@@ -209,7 +209,7 @@ function updateReportLink() {
   const row = series?.[state.h];
   const iso = isIsoHour(new URLSearchParams(location.search).get("hour"));
   report.href =
-    "/tonight/" + local.slug + (row && !state.replay && state.hourChosen ? "?hour=" + formatHour(row.time, iso) : "");
+    "/tonight/" + local.slug + (row && !state.replay && state.h ? "?hour=" + formatHour(row.time, iso) : "");
 }
 function updateDetails() {
   const { pin } = state;
@@ -473,7 +473,7 @@ function writeView(entry) {
     else url.hash = new URLSearchParams(county ? { lat, lon, name, county } : { lat, lon, name });
   }
   const iso = isIsoHour(new URLSearchParams(location.search).get("hour"));
-  if (!state.replay && state.hourChosen) url.searchParams.set("hour", formatHour(series[state.h].time, iso));
+  if (!state.replay && state.h) url.searchParams.set("hour", formatHour(series[state.h].time, iso));
   if (location.href === url.href) return;
   if (entry) history.pushState(entry, "", url);
   else history.replaceState(el("details").hidden ? null : history.state, "", url);
@@ -500,7 +500,6 @@ el("target").onclick = () => select(state.pin, true);
 function chooseSpell() {
   stop();
   state.h = (best.clear.time - start()) / H;
-  state.hourChosen = true;
   select(best.pin, true);
 }
 el("best").onclick = chooseSpell;
@@ -894,7 +893,6 @@ el("play").onclick = () => {
   el("play").ariaLabel = "Pause";
   timer = setInterval(() => {
     state.h = (state.h + 1) % series.length;
-    state.hourChosen = !state.replay && state.h > 0;
     scrub();
     if (!state.replay) writeView();
   }, 680);
@@ -902,7 +900,6 @@ el("play").onclick = () => {
 el("hour").oninput = () => {
   stop();
   state.h = +el("hour").value;
-  state.hourChosen = state.h > 0;
   scrub();
   writeView();
 };
@@ -914,7 +911,6 @@ function switchView(replay) {
   stop();
   state.replay = replay;
   state.h = 0;
-  state.hourChosen = false;
   el("forecast").ariaPressed = String(!replay);
   el("replay").ariaPressed = String(replay);
   update();
@@ -994,7 +990,6 @@ function restoreView() {
         : null;
   const h = linkedHour(params, start(), 48 - state.offset);
   state.h = h ?? 0;
-  state.hourChosen = h != null && (params.get("hour") ?? "").trim() !== "";
   if (pin) select(pin, true, false);
   else if (!el("details").hidden) overviewView();
   else {
@@ -1031,16 +1026,12 @@ window.addEventListener("popstate", () => {
 });
 function updateForecast(data) {
   const first = !state.data;
-  const selected = !first && !state.replay && state.hourChosen ? series[state.h].time : null;
+  const selected = !first && !state.replay && state.h ? series[state.h].time : null;
   state.data = data;
   state.offset = Math.max(0, Math.min(48, Math.floor((Date.now() - data.start) / H)));
   best = data.mode === "demo" ? { location: locations[0] } : ukOutlook(data, start());
   if (el("details").hidden) state.pin = best.location;
-  if (!state.replay) {
-    const raw = selected ? (selected - start()) / H : null;
-    state.h = raw == null ? 0 : Math.max(0, Math.min(48 - state.offset, raw));
-    if (raw != null && raw < 0) state.hourChosen = false;
-  }
+  if (!state.replay) state.h = selected ? Math.max(0, Math.min(48 - state.offset, (selected - start()) / H)) : 0;
   if (first) {
     // Let the answer paint before fetching and initialising the interactive map.
     requestAnimationFrame(() => requestAnimationFrame(loadMap));

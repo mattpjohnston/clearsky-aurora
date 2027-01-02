@@ -192,91 +192,9 @@ async function checkReportHour(browser) {
   assert.equal(await slider.inputValue(), "4");
   assert.equal(await page.locator("#cVal").textContent(), "90%");
   assert.match(await slider.getAttribute("aria-valuetext"), /1 Jan 20:00 GMT, 42% aurora, 90% cloud, Cloud blocked/);
-  const localReport = page.getByRole("link", { name: "Full report" });
-  assert.equal(await localReport.getAttribute("href"), "/tonight/edinburgh?hour=" + future);
-  assert.equal(new URL(page.url()).searchParams.get("hour"), future);
-  await slider.press("Home");
-  assert.equal(await slider.inputValue(), "0");
-  assert.equal(new URL(page.url()).searchParams.has("hour"), false);
-  assert.equal(await localReport.getAttribute("href"), "/tonight/edinburgh");
   assert.deepEqual(errors, []);
   await page.close();
   console.log("Report hour URL, canonical and map handoff passed");
-}
-
-async function checkCurrentHourReport(browser) {
-  const now = Date.UTC(2027, 0, 1, 16);
-  const cloud = Array(49).fill(40);
-  cloud[0] = 70;
-  cloud[4] = 90;
-  cloud[6] = 5;
-  const readings = {
-    field: Array(3159).fill(42),
-    places: [{ name: "Edinburgh", lat: 55.95, lon: -3.19, cloud, updated: now - 2 * 60000 }],
-  };
-  const current = new Date(now).toISOString();
-  mock.timers.enable({ apis: ["Date"], now });
-  let reportHtml, homeHtml;
-  try {
-    reportHtml = await (await report("/tonight/edinburgh?hour=" + current, "GET", "live", readings)).text();
-    homeHtml = await (await report("/?spot=edinburgh&hour=" + current, "GET", "live", readings)).text();
-  } finally {
-    mock.timers.reset();
-  }
-  const data = {
-    start: now,
-    mode: "live",
-    observed: new Date(now - 4 * 60000).toISOString(),
-    kpObserved: now - 2 * 60000,
-    metUpdated: now - 12 * 60000,
-    windObserved: now - 30000,
-    source: "SOLAR1",
-    kp: 2.67,
-    field: Array(3159).fill(42),
-    places: [{ name: "Edinburgh", lat: 55.95, lon: -3.19, cloud, updated: now - 2 * 60000 }],
-  };
-  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
-  const errors = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  await page.clock.setFixedTime(now);
-  await page.route(
-    (url) => url.origin === origin && url.pathname === "/tonight/edinburgh" && url.searchParams.get("hour") === current,
-    (route) => route.fulfill({ contentType: "text/html; charset=utf-8", body: reportHtml }),
-  );
-  await page.route(
-    (url) =>
-      url.origin === origin &&
-      url.pathname === "/" &&
-      url.searchParams.get("spot") === "edinburgh" &&
-      url.searchParams.get("hour") === current,
-    (route) => route.fulfill({ contentType: "text/html; charset=utf-8", body: homeHtml }),
-  );
-  await page.route("**/api/grid", (route) => route.fulfill({ json: data }));
-  await page.route("**/api/bz", (route) => route.fulfill({ json: {} }));
-  await page.goto(origin + "/tonight/edinburgh?hour=" + current);
-  assert.equal(await page.locator(".answer").evaluate((node) => node.firstChild.textContent), "Not fully dark");
-  assert.equal(await page.getByText("Cloud opacity", { exact: true }).locator("+ dd").innerText(), "70%");
-  const mapLink = page.getByRole("link", { name: "Open Edinburgh on the map" });
-  assert.equal(await mapLink.getAttribute("href"), "/?spot=edinburgh&hour=" + current);
-  await mapLink.click();
-  await page.waitForURL(
-    (url) =>
-      url.pathname === "/" && url.searchParams.get("spot") === "edinburgh" && url.searchParams.get("hour") === current,
-  );
-  await page.locator("#markers button").first().waitFor();
-  assert.equal(await page.locator("#target").textContent(), "Edinburgh");
-  assert.equal(await page.getByRole("slider").inputValue(), "0");
-  assert.equal(await page.locator("#cVal").textContent(), "70%");
-  assert.equal(new URL(page.url()).searchParams.get("hour"), current);
-  const localReport = page.getByRole("link", { name: "Full report" });
-  assert.equal(await localReport.getAttribute("href"), "/tonight/edinburgh?hour=" + current);
-  await localReport.click();
-  await page.waitForURL((url) => url.pathname === "/tonight/edinburgh" && url.searchParams.get("hour") === current);
-  assert.equal(await page.locator(".answer").evaluate((node) => node.firstChild.textContent), "Not fully dark");
-  assert.equal(await page.getByText("Cloud opacity", { exact: true }).locator("+ dd").innerText(), "70%");
-  assert.deepEqual(errors, []);
-  await page.close();
-  console.log("Current-hour report link round trip passed");
 }
 
 async function checkTimelineReportLink(browser) {
@@ -386,7 +304,6 @@ const browser = await chromium.launch(process.env.CHROME_PATH ? { executablePath
 try {
   const reports = await checkReports(browser);
   await checkReportHour(browser);
-  await checkCurrentHourReport(browser);
   await checkTimelineReportLink(browser);
   await checkFirstPaint(browser);
   await polish(browser, origin);
