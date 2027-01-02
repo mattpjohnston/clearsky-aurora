@@ -152,8 +152,6 @@ body.report {
   display: flex;
   align-items: end;
   padding-bottom: var(--sm);
-  min-width: var(--target);
-  min-height: var(--target);
 }
 @media (width >= 840px) {
   .report main {

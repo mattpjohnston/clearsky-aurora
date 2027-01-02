@@ -478,7 +478,6 @@ dialog {
   color: var(--primary);
   cursor: pointer;
   min-width: var(--target);
-  min-height: var(--target);
   line-height: var(--target);
 }
 #updates:has(#directory[open], #retryGrid:not([hidden])) {
