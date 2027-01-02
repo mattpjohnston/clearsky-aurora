@@ -1082,7 +1082,7 @@ await test("report and home links preserve a valid forecast hour while canonical
     const html = await res.text();
     assert.match(html, /<p class="answer">Aurora possible<span>.*Cloud opacity is 70% at 16:00 GMT/s);
     assert.match(html, /Cloud opacity<\/dt>\s*<dd>70%<\/dd>/);
-    assert.match(html, /The linked hour is unavailable/);
+    assert.match(html, /The linked hour is unavailable\. Showing the default outlook instead\./);
     assert.ok(html.includes('<link rel="canonical" href="' + base + '/tonight/edinburgh"'));
     assert.doesNotMatch(html, /<link rel="canonical" href="[^"]+\?/);
   }
@@ -1100,10 +1100,10 @@ await test("report and home links preserve a valid forecast hour while canonical
   assert.doesNotMatch(tomorrow, /<h1>[^<]*tonight/i);
   assert.equal(await page(hub + "?hour=" + future), await page(hub), "The UK outlook must ignore the hour query");
   assert.equal(await page(hub + "?hour=invalid"), await page(hub));
-  assert.match(
-    await (await report("/tonight/edinburgh?hour=999", "GET", "demo")).text(),
-    /The linked hour is unavailable/,
-  );
+  const unavailable = await (await report("/tonight/edinburgh?hour=999", "GET", "demo")).text();
+  assert.match(unavailable, /The linked hour is unavailable\./);
+  assert.doesNotMatch(unavailable, /Showing the default outlook instead/);
+  assert.match(unavailable, /Live readings are unavailable\. Check again shortly\./);
   const defaultHome = await page("/?spot=edinburgh");
   assert.ok(defaultHome.includes('href="/tonight/edinburgh"'));
   assert.doesNotMatch(defaultHome, /href="\/tonight\/edinburgh\?hour=/);
@@ -1118,6 +1118,70 @@ await test("report and home links preserve a valid forecast hour while canonical
       'class="map-link" href="/?spot=edinburgh&amp;hour=' + future + '"',
     ),
   );
+});
+
+await test("place reports show the selected night when data covers it and label tonight otherwise", async (t) => {
+  const now = Date.UTC(2027, 0, 1, 16);
+  t.mock.method(Date, "now", () => now);
+  const cloud = Array(49).fill(40);
+  cloud[4] = 90;
+  cloud[28] = 5;
+  cloud[48] = 30;
+  const readings = {
+    field: Array(3159).fill(42),
+    places: [{ name: "Edinburgh", lat: 55.95, lon: -3.19, cloud, updated: now - 2 * 60000 }],
+  };
+  const page = async (path) => (await report(path, "GET", "live", readings)).text();
+  const rows = (html) => {
+    const table = html.match(/<table>([\s\S]*?)<\/table>/)?.[1] ?? "";
+    return [...table.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/g)].map((match) =>
+      match[1]
+        .replace(/<[^>]+>/g, " ")
+        .replace(/\s+/g, " ")
+        .trim(),
+    );
+  };
+  const tomorrow = await page("/tonight/edinburgh?hour=" + (now + 28 * H));
+  assert.match(tomorrow, /<h1>Can I see the Northern Lights from Edinburgh on 2 Jan 2027\?<\/h1>/);
+  assert.match(tomorrow, /<p class="answer">Aurora possible<span>.*Cloud opacity is 5% at 20:00 GMT/s);
+  assert.match(tomorrow, /Astronomical darkness for the night of 2 Jan <time>/);
+  assert.match(tomorrow, /For the night of 2 Jan\./);
+  assert.doesNotMatch(tomorrow, /For tonight, 1 Jan\./);
+  const tomorrowTable = rows(tomorrow);
+  assert.ok(
+    tomorrowTable.some((row) => row.startsWith("20:00 GMT 5% ")),
+    JSON.stringify(tomorrowTable),
+  );
+  assert.ok(tomorrowTable.some((row) => row.includes("3 Jan 00:00 GMT")));
+  assert.ok(!tomorrowTable.some((row) => row.includes("2 Jan 00:00 GMT")));
+
+  const later = await page("/tonight/edinburgh?hour=" + (now + 48 * H));
+  assert.match(later, /<h1>Can I see the Northern Lights from Edinburgh on 3 Jan 2027\?<\/h1>/);
+  assert.match(later, /Cloud opacity is 30% at 16:00 GMT/);
+  assert.match(later, /Astronomical darkness tonight, 1 Jan <time>/);
+  assert.match(later, /For tonight, 1 Jan\./);
+  assert.doesNotMatch(later, /For the night of 3 Jan/);
+  const laterTable = rows(later);
+  assert.ok(
+    laterTable.some((row) => row.startsWith("20:00 GMT 90% ")),
+    JSON.stringify(laterTable),
+  );
+  assert.ok(laterTable.some((row) => row.includes("2 Jan 00:00 GMT")));
+  assert.ok(!laterTable.some((row) => row.includes("3 Jan")));
+});
+
+await test("report night boundaries follow 23 and 25 hour UK clock-change nights", async (t) => {
+  let clock = Date.UTC(2027, 2, 27, 16);
+  t.mock.method(Date, "now", () => clock);
+  const readings = {
+    field: Array(3159).fill(42),
+    places: [{ name: "Edinburgh", lat: 55.95, lon: -3.19, cloud: Array(49).fill(40), updated: clock }],
+  };
+  const spring = await (await report("/tonight/edinburgh?hour=" + (clock + 19 * H), "GET", "live", readings)).text();
+  assert.match(spring, /<h1>Can I see the Northern Lights from Edinburgh on 28 Mar 2027\?<\/h1>/);
+  clock = Date.UTC(2027, 9, 30, 16);
+  const autumn = await (await report("/tonight/edinburgh?hour=" + (clock + 19 * H), "GET", "live", readings)).text();
+  assert.match(autumn, /<h1>Can I see the Northern Lights from Edinburgh tonight\?<\/h1>/);
 });
 
 await test("waitlist persists normalized emails in R2 without calling Stripe", async (t) => {
