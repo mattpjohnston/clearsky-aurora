@@ -126,7 +126,7 @@ body.report {
   color: var(--subtle);
 }
 .report .clear {
-  background: var(--ink);
+  background: var(--chart-clear);
   color: var(--text);
 }
 .report .places {

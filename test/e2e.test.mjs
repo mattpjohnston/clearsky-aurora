@@ -838,7 +838,7 @@ await test("UK recommendation follows a clear aurora chance even when London has
     assert.match(quiet, /Aurora unlikely/);
     assert.doesNotMatch(quiet, /Aurora possible/);
   }
-  assert.match(await page("/"), /Clearest dark spell<.+id="bestName">London</);
+  assert.match(await page("/"), /Clearest dark spell tonight<.+id="bestName">London</);
 });
 
 await test("UK clocks distinguish both 01:00 hours, with UTC reserved for sources", async (t) => {
@@ -939,7 +939,10 @@ await test("the UK answer and sharing cards distinguish tied peaks from a clear 
   for (const path of ["/", hub]) {
     const html = await (await report(path, "GET", "live", readings)).text();
     const description = html.match(/name="description" content="([^"]+)"/)[1];
-    assert.match(description, /Aurora unlikely.*UK peak.*1%.*Orkney and Shetland.*London.*0%.*23:00 GMT.*2%/);
+    assert.match(
+      description,
+      /Aurora unlikely.*UK peak.*1%.*Orkney and Shetland.*Clearest dark spell tonight.*London.*0%.*23:00 GMT.*2%/,
+    );
     for (const tag of ["og:description", "twitter:description"])
       assert.ok(html.includes('"' + tag + '" content="' + description + '"'));
     const graph = metadata(html);
@@ -951,11 +954,16 @@ await test("the UK answer and sharing cards distinguish tied peaks from a clear 
       .replace(/<[^>]+>/g, " ");
     assert.match(answer, /Aurora unlikely.*1%.*Orkney and Shetland.*London.*0%.*23:00 GMT.*2%/s);
     assert.doesNotMatch(answer, /Aurora possible|Best chance tonight/);
+    if (path === "/") {
+      assert.match(html, /<button id="best"[^>]*\bhidden\b/);
+      assert.doesNotMatch(html, /id="target"[^>]*>London</);
+    }
     if (path === hub) {
       assert.equal(graph[3].spatialCoverage, "United Kingdom");
       const local = graph[3].variableMeasured.find((v) => v.name === "Aurora probability");
-      assert.equal(local.value, 0);
-      assert.match(local.description, /London/);
+      assert.equal(local.value, 1);
+      assert.match(local.description, /Orkney|Shetland/);
+      assert.doesNotMatch(local.description, /London/);
       assert.equal(graph[3].variableMeasured.find((v) => v.name === "UK peak aurora probability").value, 1);
     }
   }
@@ -1247,4 +1255,82 @@ await test("terrain downloads separately from the map script", async () => {
   const terrain = await get("/relief.jpg");
   assert.equal(terrain.headers.get("content-type"), "image/jpeg");
   assert.deepEqual([...new Uint8Array(await terrain.arrayBuffer(), 0, 3)], [255, 216, 255]);
+});
+
+await test("visitor P2 fixes: tonight wording, non-zero UK highlight, and non-green clear-dark chart tokens", async (t) => {
+  t.mock.method(Date, "now", () => start);
+  const belfastHour = start + 2 * H;
+
+  // 1. All-zero UK aurora: clearest dark spell explicitly says "tonight" on home and local report.
+  const allZero = {
+    field: Array(3159).fill(0),
+    places: [
+      {
+        name: "Belfast",
+        lat: 54.6,
+        lon: -5.93,
+        cloud: Array.from({ length: 49 }, (_, i) => (i === 2 ? 4 : 80)),
+      },
+      { name: "Shetland", lat: 60.32, lon: -1.25, cloud: Array(49).fill(85) },
+    ],
+  };
+  const zeroHome = await (await report("/", "GET", "live", allZero)).text();
+  assert.match(zeroHome, /id="bestTitle">Clearest dark spell tonight</);
+  assert.match(zeroHome, /id="bestName">Belfast</);
+  assert.doesNotMatch(zeroHome, /Clearest dark spell(?! tonight)/);
+  const belfastReport = await (await report("/tonight/belfast", "GET", "live", allZero)).text();
+  assert.match(belfastReport, /Clearest dark spell tonight in Belfast/);
+  assert.ok(
+    belfastReport.includes('href="/?spot=belfast&amp;hour=' + belfastHour + '"'),
+    "local report preserves report-hour URL",
+  );
+
+  // 2a. Clear northern single-digit aurora beats clearer 0%-aurora Belfast.
+  const northClearField = Array(3159).fill(0);
+  northClearField[(60 - 40) * 81 + (-1 + 35)] = 5;
+  const northClear = {
+    field: northClearField,
+    places: [
+      { name: "Belfast", lat: 54.6, lon: -5.93, cloud: Array(49).fill(2) },
+      { name: "Shetland", lat: 60.32, lon: -1.25, cloud: Array(49).fill(18) },
+    ],
+  };
+  const clearHome = await (await report("/", "GET", "live", northClear)).text();
+  assert.match(clearHome, /id="bestTitle">Best clear spell tonight</);
+  assert.match(clearHome, /id="bestName">Shetland</);
+  assert.match(clearHome, /id="target"[^>]*>Shetland</);
+  const clearHub = await (await report(hub, "GET", "live", northClear)).text();
+  assert.match(clearHub, /<h2>Shetland readings<\/h2>/);
+  assert.ok(clearHub.includes('href="/?spot=shetland&amp;hour=' + start + '"'));
+  const clearBelfastReport = await (await report("/tonight/belfast", "GET", "live", northClear)).text();
+  assert.ok(
+    clearBelfastReport.includes('href="/?spot=belfast&amp;hour=' + start + '"'),
+    "local Belfast report still keeps its own report-hour URL",
+  );
+
+  // 2b. Cloudy northern aurora still prevents highlighting 0%-aurora Belfast.
+  const northCloudy = {
+    field: northClearField,
+    places: [
+      { name: "Belfast", lat: 54.6, lon: -5.93, cloud: Array(49).fill(2) },
+      { name: "Shetland", lat: 60.32, lon: -1.25, cloud: Array(49).fill(65) },
+    ],
+  };
+  const cloudyHome = await (await report("/", "GET", "live", northCloudy)).text();
+  assert.match(cloudyHome, /<button id="best"[^>]*\bhidden\b/);
+  assert.match(cloudyHome, /id="target"[^>]*>Shetland</);
+  assert.doesNotMatch(cloudyHome, /id="bestName">Belfast</);
+  const cloudyHub = await (await report(hub, "GET", "live", northCloudy)).text();
+  assert.match(cloudyHub, /<h2>Shetland readings<\/h2>/);
+  assert.ok(cloudyHub.includes('href="/?spot=shetland"'));
+  assert.doesNotMatch(cloudyHub, /href="\/\?spot=belfast/);
+
+  // 3. Chart and report clear-and-dark tokens must not use green (reserved for aurora).
+  const style = await (await get("/style.css")).text();
+  const clearHex = style.match(/--chart-clear:\s*#([0-9a-f]{6})/i)?.[1];
+  assert.ok(clearHex, "expected hex token for --chart-clear");
+  const [r, g, b] = [0, 2, 4].map((i) => parseInt(clearHex.slice(i, i + 2), 16));
+  assert.ok(!(g > r + 4 && g > b + 4), `--chart-clear (#${clearHex}) must not be green`);
+  const reportCss = await (await get("/report.css")).text();
+  assert.doesNotMatch(reportCss, /\.report\s+\.clear\s*\{[^}]*var\(--ink\)/);
 });

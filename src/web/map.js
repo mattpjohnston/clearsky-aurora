@@ -428,33 +428,85 @@ export async function setup(select) {
   function refreshMarkers() {
     el("reset").hidden = zoom === 1 && dx === 0 && dy === 0;
     const bounds = map.getBoundingClientRect();
-    const occupied = ["tools", "panel", "key", "target"]
+    const chrome = ["tools", "panel", "key", "target"]
       .map((id) => el(id).getBoundingClientRect())
       .filter((r) => r.width > 0);
-    function fits(item) {
-      const { left, right } = item.getBoundingClientRect();
-      const { top, bottom } = (item.firstElementChild ?? item).getBoundingClientRect();
+    const occupied = [...chrome];
+    const buttons = [];
+    const overlaps = (a, b, pad = 0) =>
+      a.left < b.right + pad && a.right > b.left - pad && a.top < b.bottom + pad && a.bottom > b.top - pad;
+    function fits(item, strict = false) {
+      const box = item.getBoundingClientRect();
+      if (item.tagName === "BUTTON") {
+        const pill = item.firstElementChild.getBoundingClientRect();
+        const vis = {
+          left: box.left,
+          right: box.right,
+          top: pill.top,
+          bottom: item.classList.contains("above") ? Math.max(pill.bottom, box.bottom) : pill.bottom,
+        };
+        const outOfBounds = strict
+          ? box.left < bounds.left || box.right > bounds.right || box.top < bounds.top || box.bottom > bounds.bottom
+          : vis.left < bounds.left || vis.right > bounds.right || vis.top < bounds.top || vis.bottom > bounds.bottom;
+        const collides = strict
+          ? chrome.some((b) => overlaps(box, b, 0) || overlaps(vis, b, 4)) ||
+            buttons.some(({ box: b }) => overlaps(box, b, 2))
+          : occupied.some((b) => overlaps(vis, b, 4));
+        if (outOfBounds || collides) {
+          item.remove();
+          return false;
+        }
+        occupied.push(vis);
+        buttons.push({ item, box, vis });
+        return true;
+      }
       if (
-        left < bounds.left ||
-        right > bounds.right ||
-        top < bounds.top ||
-        bottom > bounds.bottom ||
-        occupied.some((b) => b.left < right + 4 && b.right > left - 4 && b.top < bottom + 4 && b.bottom > top - 4)
+        box.left < bounds.left ||
+        box.right > bounds.right ||
+        box.top < bounds.top ||
+        box.bottom > bounds.bottom ||
+        occupied.some((b) => overlaps(box, b, 4))
       ) {
         item.remove();
         return false;
       }
-      occupied.push({ left, right, top, bottom });
+      occupied.push(box);
       return true;
+    }
+    function trimOverlaps() {
+      // Split any overlapping invisible 48px vertical padding at the midpoint between visible pills.
+      for (const a of buttons) {
+        let clipTop = 0;
+        let clipBottom = 0;
+        for (const b of buttons) {
+          if (a === b || !overlaps(a.box, b.box, 0)) continue;
+          if (b.vis.bottom <= a.vis.top) {
+            const mid = (b.vis.bottom + a.vis.top) / 2;
+            clipTop = Math.max(clipTop, mid - a.box.top);
+          } else if (a.vis.bottom <= b.vis.top) {
+            const mid = (a.vis.bottom + b.vis.top) / 2;
+            clipBottom = Math.max(clipBottom, a.box.bottom - mid);
+          }
+        }
+        for (const c of chrome) {
+          if (!overlaps(a.box, c, 0)) continue;
+          if (c.bottom <= a.vis.top) clipTop = Math.max(clipTop, c.bottom - a.box.top);
+          else if (a.vis.bottom <= c.top) clipBottom = Math.max(clipBottom, a.box.bottom - c.top);
+        }
+        if (clipTop > 0) a.item.style.setProperty("--clip-top", clipTop.toFixed(2) + "px");
+        if (clipBottom > 0) a.item.style.setProperty("--clip-bottom", clipBottom.toFixed(2) + "px");
+      }
     }
     function atSpot(spot, name, active) {
       const west =
         x(spot.lon) > w * 0.7 ||
         ["Donegal", "Snowdonia", "Orkney", "Abisko", "Brecon Beacons", "Lewis"].includes(spot.name);
       return (
-        fits(label(name, spot.lat, spot.lon, spot, active, west)) ||
-        fits(label(name, spot.lat, spot.lon, spot, active, !west)) ||
-        (active && fits(label(name, spot.lat, spot.lon, spot, active, false, true)))
+        fits(label(name, spot.lat, spot.lon, spot, active, west), true) ||
+        fits(label(name, spot.lat, spot.lon, spot, active, !west), true) ||
+        fits(label(name, spot.lat, spot.lon, spot, active, west), false) ||
+        fits(label(name, spot.lat, spot.lon, spot, active, !west), false) ||
+        (active && fits(label(name, spot.lat, spot.lon, spot, active, false, true), false))
       );
     }
     const samePlace = (a, b) => a && b && a.lat === b.lat && a.lon === b.lon;
@@ -467,6 +519,7 @@ export async function setup(select) {
         const spot = data.places[i];
         if (spot && !samePlace(spot, pin) && !samePlace(spot, bestPin)) atSpot(spot, spot.name, false);
       }
+    trimOverlaps();
     for (const region of [
       ["Iceland", 65, -18],
       ["Ireland", 53, -8.6],

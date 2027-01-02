@@ -108,6 +108,14 @@ export function tonight(data, pin, start, hours = 24, from = start) {
 
 // A rounded single-digit chance is too low to recommend a trip.
 const possible = (chance) => Math.round(chance) >= 10;
+const nonzero = (chance) => Math.round(chance) > 0;
+function betterChance(a, b) {
+  if (!b) return true;
+  if (a.visible !== b.visible) return a.visible > b.visible;
+  if (a.aurora !== b.aurora) return a.aurora > b.aurora;
+  if (a.cloud !== b.cloud) return a.cloud < b.cloud;
+  return a.time < b.time;
+}
 export function verdict(row) {
   if (!row || row.dark < 1) return "No full darkness";
   if (!clearHour(row)) return "Cloud blocked";
@@ -155,10 +163,19 @@ export function ukPeak(data) {
 }
 
 export function outlook(data, places, hours = 48, from = data.start, start = data.start) {
-  let dark, clear, pin, clearest, clearestPin;
+  let dark, darkPin, clear, pin, clearAurora, clearAuroraPin, clearest, clearestPin, peakPin;
+  let peakAurora = 0;
   for (const place of places) {
+    const nowAurora = read(data, place.lat, place.lon, 0, false).aurora;
+    if (nonzero(nowAurora) && nowAurora > peakAurora) {
+      peakAurora = nowAurora;
+      peakPin = place;
+    }
     const candidate = tonight(data, place, start, hours, from);
-    dark ??= candidate.best;
+    if (candidate.best && betterChance(candidate.best, dark)) {
+      dark = candidate.best;
+      darkPin = place;
+    }
     const spell = candidate.clearest;
     if (
       spell &&
@@ -168,7 +185,12 @@ export function outlook(data, places, hours = 48, from = data.start, start = dat
       clearestPin = place;
     }
     const row = candidate.clear;
-    if (!row || !possible(row.aurora)) continue;
+    if (!row) continue;
+    if (nonzero(row.aurora) && betterChance(row, clearAurora)) {
+      clearAurora = row;
+      clearAuroraPin = place;
+    }
+    if (!possible(row.aurora)) continue;
     if (!clear || row.visible > clear.visible || (row.visible === clear.visible && row.time < clear.time)) {
       clear = row;
       pin = place;
@@ -182,27 +204,45 @@ export function outlook(data, places, hours = 48, from = data.start, start = dat
       title: "Best chance tonight",
       marker: "best chance at " + time(clear.time),
     };
-  if (clearest)
+  if (clearAurora) {
+    const alsoClearest = !clearest || clearAurora.cloud <= clearest.cloud;
+    return {
+      label: verdict(clearAurora),
+      pin: clearAuroraPin,
+      clear: clearAurora,
+      title: alsoClearest ? "Clearest dark spell tonight" : "Best clear spell tonight",
+      marker: (alsoClearest ? "clearest at " : "best clear at ") + time(clearAurora.time),
+    };
+  }
+  const hasAurora = Boolean(peakPin || (dark && nonzero(dark.aurora)));
+  if (clearest && !hasAurora)
     return {
       label: verdict(clearest),
       pin: clearestPin,
       clear: clearest,
-      title: "Clearest dark spell",
+      title: "Clearest dark spell tonight",
       marker: "clearest at " + time(clearest.time),
     };
-  return { label: dark ? "Cloud all night" : "No full darkness" };
+  const bestPin = hasAurora ? (dark && nonzero(dark.aurora) ? darkPin : peakPin) : undefined;
+  if (clearest)
+    return {
+      label: verdict(clearest),
+      bestPin,
+      fallback: { pin: clearestPin, clear: clearest, title: "Clearest dark spell tonight" },
+    };
+  return { label: dark ? "Cloud all night" : "No full darkness", ...(bestPin && { bestPin }) };
 }
 export function placeOutlook(data, pin, start = data.start) {
   const { hours, noon } = nightPeriod(start);
   const night = darkWindow(pin, noon);
-  const result = outlook(data, [pin], hours, noon, start);
+  const { bestPin: _bestPin, fallback: _fallback, ...result } = outlook(data, [pin], hours, noon, start);
   if (night && night[1] < start) result.label = "Full darkness has ended";
   else if (night && result.label === "No full darkness") result.label = "No fully dark hour";
   return { ...result, night, location: pin };
 }
 export function ukOutlook(data, start = data.start) {
   const { hours, noon } = nightPeriod(start);
-  const result = outlook(data, ukPlaces, hours, noon, start);
+  const { bestPin, fallback, ...result } = outlook(data, ukPlaces, hours, noon, start);
   const { peak, where } = ukPeak(data);
   let label = result.label;
   if (peak === 0) label = "No aurora expected in the UK";
@@ -210,16 +250,19 @@ export function ukOutlook(data, start = data.start) {
   else if (result.clear) {
     if (Math.round(result.clear.aurora) === 0) label = "No aurora expected under clear UK skies";
     else label += " in the UK";
+  } else if (fallback) {
+    label = "No aurora expected under clear UK skies";
   }
-  const location = result.pin ?? ukPlaces[0];
+  const location = result.pin ?? bestPin ?? ukPlaces[0];
   const valid = Date.parse(data.forecast);
   const when = Number.isFinite(valid) ? " for " + stamp(valid) : "";
   let summary = `UK peak ${peak}% ${where}${when}.`;
-  if (result.clear) {
-    const { aurora, cloud, time: hour } = result.clear;
+  const spell = result.clear ? { pin: location, clear: result.clear, title: result.title } : fallback;
+  if (spell) {
+    const { aurora, cloud, time: hour } = spell.clear;
     const chance = Math.round(aurora);
     const local = chance === peak ? "" : ` (${chance}% aurora)`;
-    summary += ` ${result.title} in ${location.name}${local} at ${stamp(hour)} with ${Math.round(cloud)}% cloud.`;
+    summary += ` ${spell.title} in ${spell.pin.name}${local} at ${stamp(hour)} with ${Math.round(cloud)}% cloud.`;
   } else if (!possible(peak)) summary += " " + result.label + ".";
   return { ...result, label, peak, summary, location, night: darkWindow(location, noon) };
 }
