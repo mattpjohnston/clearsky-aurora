@@ -404,7 +404,7 @@ try {
     assert.equal(await page.locator("#target").textContent(), "London");
     await page.getByRole("button", { name: "London, clearest at 22:00 GMT", exact: true }).waitFor();
     assert.ok(await page.locator("#thumb").isVisible());
-    const spell = page.getByRole("button", { name: /^Clearest dark spell London / });
+    const spell = page.getByRole("button", { name: /^Clearest dark spell tonight London / });
     if (width === 390) assert.ok((await spell.boundingBox()).height >= 48, "Clearest spell must be 48px tall");
     await spell.click();
     await page.getByRole("heading", { name: "London", exact: true }).waitFor();

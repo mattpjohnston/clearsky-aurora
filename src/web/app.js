@@ -287,8 +287,14 @@ function plot(ctx, width, height, scale) {
     if (row.dark < 1) continue;
     const start = Math.round(x(Math.max(first, row.time - cadence / 2)));
     const end = Math.round(x(Math.min(last, row.time + cadence / 2)));
-    ctx.fillStyle = tokenColor(clearHour(row) ? "chart-clear" : "chart-dark");
-    ctx.fillRect(start, top, end - start || (first === last ? scale : 0), bottom - top);
+    const span = end - start || (first === last ? scale : 0);
+    const clear = clearHour(row);
+    ctx.fillStyle = tokenColor(clear ? "chart-clear" : "chart-dark");
+    ctx.fillRect(start, top, span, bottom - top);
+    if (clear) {
+      ctx.fillStyle = tokenColor("chart-clear-cap");
+      ctx.fillRect(start, top, span, 2 * scale);
+    }
   }
   for (const percent of [0, 50, 100]) {
     ctx.fillStyle = tokenColor("grid");

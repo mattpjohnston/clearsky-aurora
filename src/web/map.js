@@ -428,23 +428,43 @@ export async function setup(select) {
   function refreshMarkers() {
     el("reset").hidden = zoom === 1 && dx === 0 && dy === 0;
     const bounds = map.getBoundingClientRect();
-    const occupied = ["tools", "panel", "key", "target"]
+    const chrome = ["tools", "panel", "key", "target"]
       .map((id) => el(id).getBoundingClientRect())
       .filter((r) => r.width > 0);
+    const buttons = [];
+    const visuals = [...chrome];
+    const overlaps = (a, b, pad = 0) =>
+      a.left < b.right + pad && a.right > b.left - pad && a.top < b.bottom + pad && a.bottom > b.top - pad;
     function fits(item) {
-      const { left, right } = item.getBoundingClientRect();
-      const { top, bottom } = (item.firstElementChild ?? item).getBoundingClientRect();
+      const box = item.getBoundingClientRect();
+      if (item.tagName === "BUTTON") {
+        const pill = item.firstElementChild.getBoundingClientRect();
+        if (
+          box.left < bounds.left ||
+          box.right > bounds.right ||
+          box.top < bounds.top ||
+          box.bottom > bounds.bottom ||
+          chrome.some((b) => overlaps(box, b, 0) || overlaps(pill, b, 4)) ||
+          buttons.some((b) => overlaps(box, b, 2))
+        ) {
+          item.remove();
+          return false;
+        }
+        buttons.push(box);
+        visuals.push(pill);
+        return true;
+      }
       if (
-        left < bounds.left ||
-        right > bounds.right ||
-        top < bounds.top ||
-        bottom > bounds.bottom ||
-        occupied.some((b) => b.left < right + 4 && b.right > left - 4 && b.top < bottom + 4 && b.bottom > top - 4)
+        box.left < bounds.left ||
+        box.right > bounds.right ||
+        box.top < bounds.top ||
+        box.bottom > bounds.bottom ||
+        visuals.some((b) => overlaps(box, b, 4))
       ) {
         item.remove();
         return false;
       }
-      occupied.push({ left, right, top, bottom });
+      visuals.push(box);
       return true;
     }
     function atSpot(spot, name, active) {
